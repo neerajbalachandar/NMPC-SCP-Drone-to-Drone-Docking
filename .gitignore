@@ -1,0 +1,9 @@
+# Editor / environment
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# Per-run output of run_case.py (curated results live in results/)
+simulation/runs/
+.pytest_cache/
