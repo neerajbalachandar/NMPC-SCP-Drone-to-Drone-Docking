@@ -114,6 +114,12 @@
       <geom mesh="cf2_collision_31" class="collision"/>
       <site name="imu"/>
       <site name="actuation"/>
+      <!-- CF2.1 motors (X configuration, arm 0.046 m), firmware order M1 front-right,
+           M2 back-right, M3 back-left, M4 front-left [sync_paper 3.1] -->
+      <site name="m1" pos="0.032527 -0.032527 0"/>
+      <site name="m2" pos="-0.032527 -0.032527 0"/>
+      <site name="m3" pos="-0.032527 0.032527 0"/>
+      <site name="m4" pos="0.032527 0.032527 0"/>
     </body>
   </worldbody>
 
@@ -124,6 +130,18 @@
   <motor class="cf2" ctrlrange="-1 1" gear="0 0 0 -0.001 0 0" site="actuation" name="x_moment"/>
     <motor class="cf2" ctrlrange="-1 1" gear="0 0 0 0 -0.001 0" site="actuation" name="y_moment"/>
     <motor class="cf2" ctrlrange="-1 1" gear="0 0 0 0 0 -0.001" site="actuation" name="z_moment"/>
+    <!-- per-motor thrust [N]: 0..THRUST_MAX = 0.12 N (crazyflie-firmware CF2.1), first-order
+         motor lag, yaw reaction torque THRUST2TORQUE = 0.0069929 m (M1/M3 +, M2/M4 -).
+         Used when Config.plant_actuation = "motors"; the body_thrust / *_moment actuators
+         above are the idealised Category-2 plant ("body"). [sync_paper 3.1] -->
+    <general class="cf2" site="m1" name="motor1" gear="0 0 1 0 0 0.0069929" ctrlrange="0 0.12"
+             dyntype="filterexact" dynprm="0.05" gainprm="1" biastype="none"/>
+    <general class="cf2" site="m2" name="motor2" gear="0 0 1 0 0 -0.0069929" ctrlrange="0 0.12"
+             dyntype="filterexact" dynprm="0.05" gainprm="1" biastype="none"/>
+    <general class="cf2" site="m3" name="motor3" gear="0 0 1 0 0 0.0069929" ctrlrange="0 0.12"
+             dyntype="filterexact" dynprm="0.05" gainprm="1" biastype="none"/>
+    <general class="cf2" site="m4" name="motor4" gear="0 0 1 0 0 -0.0069929" ctrlrange="0 0.12"
+             dyntype="filterexact" dynprm="0.05" gainprm="1" biastype="none"/>
   </actuator>
 
   <sensor>

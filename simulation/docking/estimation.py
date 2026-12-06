@@ -37,6 +37,16 @@ class _KF:
         self.x = self.F @ self.x + (self.B @ u if u is not None else 0.0)
         self.P = self.F @ self.P @ self.F.T + self.Q
 
+    def planner_state(self) -> np.ndarray:
+        """[p, v] of a target filter (planner input)."""
+        return self.x[0:6].copy()
+
+    def predict_ahead(self, t: float) -> np.ndarray:
+        """Constant-velocity extrapolation of [p, v] over t (latency compensation) [3.5]."""
+        x = self.x[0:6].copy()
+        x[0:3] = x[0:3] + t * x[3:6]
+        return x
+
     def update(self, z, H, R):
         S = H @ self.P @ H.T + R
         K = np.linalg.solve(S, H @ self.P).T
@@ -159,3 +169,11 @@ class ChaserKFLegacy(_KF):
 
     def update_position(self, z):
         self.update(z, self.Hp, self.Rp)
+
+
+def make_target_filter(cfg: Config, zt0):
+    """Target filter for cfg.target_predictor [sync_paper 4.6]."""
+    if cfg.target_predictor == "cv":
+        return TargetKF(cfg, zt0)
+    from .prediction import TargetIMM, TargetKFCA
+    return TargetKFCA(cfg, zt0) if cfg.target_predictor == "ca" else TargetIMM(cfg, zt0)

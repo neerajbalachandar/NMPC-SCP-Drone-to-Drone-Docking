@@ -1,0 +1,16 @@
+# Simulation, experiments and tests (verified: Python 3.10.20, Linux). Pinned to the versions
+# that produced results/journal/category1-4; newer versions should work but are not verified
+# to reproduce the published numbers bit-for-bit.
+numpy==2.2.6
+scipy==1.14.1
+mujoco==3.6.0
+cvxpy==1.7.5
+clarabel==0.11.1
+matplotlib==3.10.8
+pytest==8.3.4
+# Video recording (run_case.py --video) needs the ffmpeg executable on PATH (not a pip package).
+#
+# Hardware flights only (flight/cflib_link.py), not needed for simulation:
+#   cflib          Crazyflie Python library
+#   motioncapture  Vicon / OptiTrack / Qualisys / VRPN client
+# Crazyswarm2 (flight/ros2_link.py) is installed with ROS 2, not pip.

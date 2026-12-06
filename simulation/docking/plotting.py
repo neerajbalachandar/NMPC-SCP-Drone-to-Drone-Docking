@@ -32,8 +32,11 @@ def episode_plots(log: dict, out_dir: str | Path) -> Path:
     m = log["meta"]
     cfg, n_app = m["cfg"], m["n_app"]
     t, p, v, pT, u, ph = log["t"], log["p"], log["v"], log["pT"], log["u"], log["phase"]
-    port = pT - n_app * cfg.d_port
-    apex = port + n_app * cfg.d_apex
+    if "port" in log:     # body-fixed port and axis of the target [sync_paper 3.3]
+        port, nT = log["port"], log["nT"]
+    else:
+        port, nT = pT - n_app * cfg.d_port, np.tile(n_app, (len(t), 1))
+    apex = port + nT * cfg.d_apex
     t_dock = m["t_capture"] if m["success"] else None
 
     # 0. estimation error
@@ -96,7 +99,8 @@ def episode_plots(log: dict, out_dir: str | Path) -> Path:
 
     # 6. approach angle (at the cone apex)
     rel = p - apex
-    ang = np.degrees(np.arccos(np.clip(-rel @ n_app / np.maximum(np.linalg.norm(rel, axis=1), 1e-9), -1, 1)))
+    ang = np.degrees(np.arccos(np.clip(-np.sum(rel * nT, axis=1) / np.maximum(np.linalg.norm(rel, axis=1), 1e-9),
+                                       -1, 1)))
     fig, ax = plt.subplots(figsize=SINGLE_COL)
     ax.plot(t, ang, "c-", label="Approach angle")
     ax.axhline(cfg.cone_half_angle_deg, color="r", ls="--", label=f"Cone ({cfg.cone_half_angle_deg:.0f}°)")
@@ -126,6 +130,19 @@ def episode_plots(log: dict, out_dir: str | Path) -> Path:
     a3.plot(k, log["plan_trust"], "y-")
     a3.set_xlabel("NMPC step"); a3.set_ylabel("Trust radius")
     _save(fig, out, "9_solver_metrics.png")
+
+    # 10. Category 3: target attitude, downwash, motion-capture gaps, supervisor mode
+    if "attT" in log:
+        fig, (a1, a2, a3) = plt.subplots(3, 1, figsize=(4.5, 6.0), sharex=True)
+        a1.plot(t, np.degrees(log["attT"][:, 0]), "r-", lw=1.5, label="target roll")
+        a1.plot(t, np.degrees(log["attT"][:, 1]), "g-", lw=1.5, label="target pitch")
+        a1.set_ylabel("Angle (deg)"); a1.legend(fontsize=8)
+        a2.plot(t, 1e3 * log["dw_force"] / 9.81, "b-", lw=1.5, label="downwash on target")
+        a2.set_ylabel("Force (g)"); a2.legend(fontsize=8)
+        a3.step(t, log["mode"], "k-", where="post", label="supervisor (0 dock, 1 abort, 2 give up, 3 blind)")
+        a3.plot(t, 10 * log["lost_c"], "m:", lw=1.2, label="chaser fix age x10 (s)")
+        a3.set_xlabel("Time (s)"); a3.set_ylabel("Mode"); a3.legend(fontsize=7)
+        _save(fig, out, "10_real_world.png")
     return out
 
 

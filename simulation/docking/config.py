@@ -22,11 +22,13 @@ class Config:
     # ablation in sync_paper.md section 2 only
     discretization: str = "zoh"     # "zoh" (exact, [2.1]) | "euler" (paper Eq. 6)
     estimator: str = "imu"          # "imu" (pos + accelerometer, 100 Hz) | "legacy" (10 Hz, pos only)
-    attitude_ctrl: str = "cascade"  # "cascade" (SO(3) angle -> rate loop, [2.9]) | "pd" (Cat. 1)
+    attitude_ctrl: str = "cf_pid"   # "cf_pid" (Crazyflie firmware PID, [3.2]) | "cascade" (SO(3)
+                                    # angle -> rate loop, [2.9]) | "pd" (Cat. 1)
 
     # ----------------------------------------------------------------- vehicle
     g: float = 9.81
-    tau_rp: float = 0.1             # roll/pitch first-order time constant [s]
+    tau_rp: float = 0.15            # roll/pitch first-order time constant [s]; identified for the
+                                    # firmware PID loop (tools/identify_plant.py) [3.2]; 0.1 for cascade
     tau_t: float = 0.05             # collective-thrust (motor) time constant [s]; the plant's
                                     # actuator filter in cf2.xml uses the same value   [2.1]
     u_min: float = 2.0              # min collective thrust acceleration [m/s^2]   (Table I)
@@ -128,11 +130,102 @@ class Config:
     # + omega x J omega. With k_rate >= 4/tau_rp the closed loop is overdamped with mean
     # delay tau_rp, i.e. the first-order lag the NMPC model assumes.
     k_rate: float = 50.0            # rate-loop bandwidth [1/s]
+    # "cf_pid" = the stock Crazyflie firmware attitude/rate PID + mixer (crazyflie.py), i.e.
+    # the inner loop that actually flies on hardware [3.2]
     # Category-1 PD (attitude_ctrl="pd" only)
     kp_att: float = 200.0
     kd_att: float = 50.0
     kp_yaw: float = 100.0
     kd_yaw: float = 25.0
+
+    # ------------------------------------------- Category 3: real-world translation [3.x]
+    # plant
+    plant_actuation: str = "motors"  # "motors": 4 CF2.1 rotors with lag, firmware capping, 0.12 N
+                                     # each [3.1] | "body": ideal thrust + torque (Category 2)
+    target_model: str = "quad"       # "quad": free-flying CF2.1 under its own controller, with
+                                     # attitude [3.3] | "kinematic": mocap body (Category 2)
+    target_kv_xy: float = 0.33       # weak horizontal velocity loop of the distressed target
+    target_kp_z: float = 16.0        # its altitude hold (PID, 100 Hz)
+    target_kd_z: float = 7.0
+    target_ki_z: float = 8.0
+    downwash: bool = True            # chaser wake on the target [3.4]
+    downwash_gain: float = 1.0       # fraction of intercepted momentum flux transferred
+    downwash_chaser_scale: float = 0.5  # chaser thrust / simulated CF2 thrust for the wake: the
+                                     # smaller chaser (<= half the target's weight); 1.0 = equal
+                                     # CF2 pair, which fails with latency [3.4]
+    downwash_spread: float = 0.085   # jet growth ds/dz (calibrated: 9 g at 0.3 m, Neural-Swarm)
+    downwash_r_prop: float = 0.0225  # CF2.1 propeller radius [m]
+    target_fail_time: float | None = None  # stress test only: the target loses power at this
+    target_fail_thrust: float = 0.6        #   time and keeps this fraction of hover thrust
+    plant_mass_scale: float = 1.0    # robustness tests only: true chaser mass / nominal
+    plant_thrust_scale: float = 1.0  # robustness tests only: true motor thrust / commanded
+    # planner: the port and the docking axis are fixed to the target body (measured
+    # attitude), not to the world [3.3]
+    port_on_target_body: bool = True
+    # timing and sensing [3.5, 3.6]
+    mocap_delay: float = 0.01        # measurement -> ground-station latency [s]
+    cmd_delay: float = 0.08          # measurement -> command applied on board [s] (solve
+                                     # deadline 70 ms + radio 10 ms)
+    latency_comp: bool = True        # predict x0 over mocap_delay + cmd_delay with the model
+    dropout_rate: float = 0.05       # motion-capture frames lost (stationary rate, per body)
+    dropout_burst: float = 5.0       # mean burst length [frames of 10 ms]
+    # safety [3.7]: arena fence (x_min, x_max, y_min, y_max, z_max) as planner constraints
+    # and supervisor trigger; supervisor thresholds (see safety.py)
+    geofence: tuple | None = (-3.5, 3.5, -2.5, 2.5, 2.5)  # set to YOUR arena minus ~0.3 m
+    geofence_margin: float = 0.3     # fence -> arena wall [m]: beyond fence + margin is unsafe
+    supervisor: bool = True
+    sup_fence_tol: float = 0.1       # chaser estimate this far beyond the fence -> abort [m]
+    sup_max_age_c: float = 0.15
+    sup_max_age_t: float = 0.30
+    sup_blind_after: float = 0.50
+    sup_max_fallback: int = 3
+    sup_near: float = 0.5            # "close to the port" [m]
+    sup_v_close: float = 1.0         # max approach speed along the axis when close [m/s]
+    sup_alpha_abort: float = 1.0     # hull contact imminent: centre distance < this x (r_C + r_T)
+    sup_lateral_abort: float = 0.1   # ... while this far off the docking axis [m] (2 r_capture)
+    sup_target_tilt_deg: float = 30.0
+    sup_target_speed: float = 1.5
+    sup_abort_standoff: float = 0.6  # abort point above the port [m]
+    sup_abort_reached: float = 0.15
+    sup_hold_time: float = 1.0
+    sup_max_aborts: int = 3
+
+    # ------------------------------------------------ Category 4: essential + excellent [4.x]
+    # yaw [4.1, 4.9]: the firmware flies roll/pitch in its own yaw frame and takes a yaw *rate*
+    yaw_mode: str = "rate"           # "rate": yaw-rate setpoint closed on the ground station (as
+                                     # cflib / Crazyswarm2 fly it) | "hold0": firmware holds yaw 0 (Cat. 3)
+    yaw_frame_comp: bool = True      # rotate the NMPC's world-frame tilt into the firmware yaw frame
+    k_yaw: float = 1.5               # yaw P gain on the ground station [1/s]
+    yawrate_max: float = 1.0         # [rad/s]
+    chaser_yaw0_deg: float = 0.0     # initial chaser yaw (tests of the yaw-frame conversion)
+    yaw_align: bool = False          # align the chaser's yaw with the target's before capture [4.9]
+    yaw_offset_deg: float = 0.0      # desired chaser yaw relative to the target's
+    yaw_phase_tol_deg: float = 15.0  # yaw error that still allows Phase 1 (yaw_align only)
+    eps_yaw_deg: float = 10.0        # yaw tolerance of a keyed latch at capture (yaw_align only)
+    target_yaw0_deg: float = 0.0     # target heading (QuadTarget)
+    target_yaw_rate_deg: float = 0.0 # target turning slowly [deg/s] (QuadTarget)
+    # real-time budget of one NMPC step on the ground station [4.2]: stop iterating when the
+    # next SCP iteration would end after it (None: iteration count only, reproducible)
+    scp_time_budget: float | None = None
+    # target motion and prediction [4.6]
+    target_motion: str = "drift"     # "drift": distressed target (Cat. 2-3) | "circle" | "weave":
+                                     # a manoeuvring target tracking a reference with its own PD
+    target_circle_radius: float = 0.5
+    target_circle_speed: float = 0.3  # [m/s]
+    target_kp_xy: float = 4.0        # PD of a manoeuvring target
+    target_kd_xy: float = 3.0
+    target_predictor: str = "cv"     # "cv" constant velocity | "ca" constant acceleration |
+                                     # "imm" interacting multiple model (CV + CA)
+    kf_target_qj: float = 0.5        # CA filter: white-jerk intensity [(m/s^3)^2 s]
+    imm_p_switch: float = 0.02       # IMM: model switching probability per second
+    target_acc_horizon: float = 1.0  # CA prediction: acceleration decays with this time constant [s]
+    # cooperative downwash compensation by the target [4.8]: the target feeds forward the
+    # predicted wake force from the chaser's position and thrust (sent over the radio)
+    downwash_ff: bool = True
+    downwash_ff_gain: float = 1.0    # model-error test: feed-forward / true wake
+    # baselines and solver variants [4.7]
+    linearization: str = "plan"      # "plan": SCP about the previous plan | "hover": linear MPC
+                                     # (dynamics linearised once about the trim)
 
     # ---------------------------------------------------------------- helpers
     def with_(self, **kw) -> "Config":
@@ -163,10 +256,19 @@ class Config:
 
 STATIC = Config()
 
+# Category-2 plant and methods (sync_paper.md Part II): every Category-3 addition off. With
+# this preset the code reproduces results/journal/category2 bit-for-bit.
+CAT2_METHODS = dict(plant_actuation="body", attitude_ctrl="cascade", target_model="kinematic",
+                    downwash=False, port_on_target_body=False, mocap_delay=0.0, cmd_delay=0.0,
+                    latency_comp=False, dropout_rate=0.0, geofence=None, supervisor=False,
+                    tau_rp=0.1, yaw_mode="hold0", downwash_ff=False)
+# Category-3 code (sync_paper.md Part III): every Category-4 change off; reproduces
+# results/journal/category3 bit-for-bit.
+CAT3_METHODS = dict(yaw_mode="hold0", downwash_ff=False)
 # The Category-1 methods (sync_paper.md, end of Category 1), for the ablation only: Euler
 # discretisation, 10 Hz position-only KF, PD attitude loop, no drag in the model,
 # unscaled trust region, obstacle clearance without the hull radius (0.5 m).
-LEGACY_METHODS = dict(discretization="euler", estimator="legacy", attitude_ctrl="pd",
+LEGACY_METHODS = dict(**CAT2_METHODS) | dict(discretization="euler", estimator="legacy", attitude_ctrl="pd",
                       drag_model=(0.0, 0.0, 0.0), trust_scale=(1.0, 1.0, 1.0, 1.0),
                       trust_r0=2.0, trust_r_min=0.05, scp_tol=1e-3, r_safe=0.0)
 LINEAR = Config(v_target_base=(0.15, 0.10, 0.0))

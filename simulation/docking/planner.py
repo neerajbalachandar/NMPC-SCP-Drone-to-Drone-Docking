@@ -19,6 +19,12 @@ Subproblem at SCP iterate (X_ref, U_ref), k = 0..N-1 stage, N terminal:
        alpha_lin,k >= alpha_min - sigma_alpha,k  (sphere-hull DCOL, linearised)  (Eq. 18)
        n_obs,k^T (p_k - p_o) >= R_o + r_C + r_safe                              (Eq. 19) [2.5]
        z_k >= z_min                                                     (floor) [2.15]
+       x_min <= x_k <= x_max, y_min <= y_k <= y_max, z_k <= z_max       (geofence) [3.7]
+
+Target attitude [3.3]: with port_on_target_body the port offset and the docking axis are
+taken in the target's body frame and rotated by its measured attitude R_T (held constant
+over the horizon): port = p_T + R_T (-n_app d_port), axis n = R_T n_app. The cone axis is a
+Parameter (the apex term enters through the precomputed n . apex, which keeps it DPP).
 
 Only a_T b3(phi, theta) is nonlinear, so the linearisation is parametrised by four 3x3
 blocks and two affine terms per step; every other coefficient is a constant.
@@ -72,7 +78,9 @@ class ScpNmpc:
         if cfg.u_max is None:
             raise ValueError("cfg.u_max must be set (derive it from the actuator, see sim.py)")
         self.N = cfg.N
-        self.n_app = cfg.arr("n_app") / np.linalg.norm(cfg.arr("n_app"))
+        self.n_app = cfg.arr("n_app") / np.linalg.norm(cfg.arr("n_app"))   # target body frame
+        self.n_cur = self.n_app.copy()                                       # world frame, now
+        self.port_off = -self.n_app * cfg.d_port
         self.rsum = cfg.r_chaser + cfg.r_target
         self.K = cfg.arr("drag_model")
         self.model = dyn.DiscreteModel(cfg.dt, cfg.g, [cfg.tau_rp, cfg.tau_rp, cfg.tau_t], self.K,
@@ -108,7 +116,7 @@ class ScpNmpc:
             "U_ref": cp.Parameter((N, NU)),
             "p_aim": cp.Parameter((N + 1, 3)),
             "apex": cp.Parameter((N, 3)),                    # cone apex for k = 1..N
-            "v_T": cp.Parameter(3),
+            "v_T": cp.Parameter(3),                          # terminal (and cv: every stage)
             "att_trim": cp.Parameter(2),
             "u_trim": cp.Parameter(NU),
             "rho_cone": cp.Parameter(nonneg=True),
@@ -118,6 +126,9 @@ class ScpNmpc:
             "rhs_col": cp.Parameter(N),
             "r": cp.Parameter(nonneg=True),
         }
+        if c.port_on_target_body:
+            P["n_ax"] = cp.Parameter(3)            # docking axis in the world frame
+            P["apex_n"] = cp.Parameter(N)          # n_ax . apex_k
         Lq = _chol_rows(c.Q_pos, self.n_app)
         Lf = _chol_rows(c.Qf_pos, self.n_app)
         sqrtR = np.sqrt(np.asarray(c.R_u, float))
@@ -125,8 +136,13 @@ class ScpNmpc:
         row = lambda vec: np.tile(np.asarray(vec, float), (N, 1))
 
         Xs, Xn = X[:N], X[1:]
+        if c.target_predictor == "cv":
+            v_stage = ones_N @ cp.reshape(P["v_T"], (1, 3), order="C")
+        else:                                        # predicted target velocity per stage [4.6]
+            P["v_Tk"] = cp.Parameter((N, 3))
+            v_stage = P["v_Tk"]
         stage = (cp.sum_squares((Xs[:, 0:3] - P["p_aim"][:N]) @ Lq)
-                 + c.Q_vel * cp.sum_squares(Xs[:, 3:6] - ones_N @ cp.reshape(P["v_T"], (1, 3), order="C"))
+                 + c.Q_vel * cp.sum_squares(Xs[:, 3:6] - v_stage)
                  + c.Q_att * cp.sum_squares(Xs[:, 6:8] - ones_N @ cp.reshape(P["att_trim"], (1, 2), order="C"))
                  + cp.sum_squares((U - ones_N @ cp.reshape(P["u_trim"], (1, 3), order="C")) @ np.diag(sqrtR)))
         terminal = (cp.sum_squares((X[N, 0:3] - P["p_aim"][N]) @ Lf)
@@ -166,8 +182,15 @@ class ScpNmpc:
         ]
         if c.terminal_equilibrium:   # terminal set [2.12]
             cons += [X[N, 3:6] == P["v_T"], X[N, 6:9] == P["u_trim"]]
+        if c.geofence is not None:   # arena fence [3.7]
+            xl, xu, yl, yu, zu = c.geofence
+            cons += [Xn[:, 0] >= xl, Xn[:, 0] <= xu, Xn[:, 1] >= yl, Xn[:, 1] <= yu, Xn[:, 2] <= zu]
         rel = Xn[:, 0:3] - P["apex"]
-        cons.append(np.cos(c.cone_half_angle) * cp.norm(rel, 2, axis=1) <= -(rel @ self.n_app) + s_cone)
+        if c.port_on_target_body:    # [3.3]
+            cons.append(np.cos(c.cone_half_angle) * cp.norm(rel, 2, axis=1)
+                        <= -(Xn[:, 0:3] @ P["n_ax"]) + P["apex_n"] + s_cone)
+        else:
+            cons.append(np.cos(c.cone_half_angle) * cp.norm(rel, 2, axis=1) <= -(rel @ self.n_app) + s_cone)
 
         self.prob = cp.Problem(cp.Minimize(cost_true + prox), cons)
         assert self.prob.is_dpp(), "subproblem must be DPP for fast re-solves"
@@ -177,15 +200,39 @@ class ScpNmpc:
 
     # ----------------------------------------------------------- geometry
     def target_prediction(self, x_tar_hat: np.ndarray) -> np.ndarray:
-        """Constant-velocity prediction of the target centre for k = 0..N (Sec. II-D)."""
+        """Prediction of the target centre for k = 0..N (Sec. II-D): constant velocity, or with
+        x_tar_hat = [p, v, a] (CA / IMM filters [4.6]) an acceleration that decays with
+        time constant target_acc_horizon (a manoeuvre is not held for the whole horizon)."""
         k = np.arange(self.N + 1)[:, None]
-        return x_tar_hat[0:3] + k * self.cfg.dt * x_tar_hat[3:6]
+        if len(x_tar_hat) < 9:
+            return x_tar_hat[0:3] + k * self.cfg.dt * x_tar_hat[3:6]
+        return x_tar_hat[0:3] + k * self.cfg.dt * x_tar_hat[3:6] + self._acc_gain()[:, None] * x_tar_hat[6:9]
+
+    def _acc_gain(self):
+        """int_0^t int_0^s exp(-r/T) dr ds at t = k dt (k = 0..N): position gain of a decaying a."""
+        T, t = self.cfg.target_acc_horizon, np.arange(self.N + 1) * self.cfg.dt
+        return T * t - T * T * (1.0 - np.exp(-t / T))
+
+    def target_velocity_prediction(self, x_tar_hat: np.ndarray) -> np.ndarray:
+        """Predicted target velocity for k = 0..N (consistent with target_prediction)."""
+        if len(x_tar_hat) < 9:
+            return np.tile(x_tar_hat[3:6], (self.N + 1, 1))
+        T, t = self.cfg.target_acc_horizon, np.arange(self.N + 1) * self.cfg.dt
+        return x_tar_hat[3:6] + (T * (1.0 - np.exp(-t / T)))[:, None] * x_tar_hat[6:9]
+
+    def set_target_attitude(self, R_T: np.ndarray | None):
+        """Body-fixed port and axis of the target at attitude R_T (None: world-fixed). [3.3]"""
+        if R_T is None or not self.cfg.port_on_target_body:
+            self.n_cur, self.port_off = self.n_app.copy(), -self.n_app * self.cfg.d_port
+        else:
+            self.n_cur = R_T @ self.n_app
+            self.port_off = -self.n_cur * self.cfg.d_port
 
     def port_from_target(self, p_T: np.ndarray) -> np.ndarray:
-        return p_T - self.n_app * self.cfg.d_port
+        return p_T + self.port_off
 
     def apex_from_target(self, p_T: np.ndarray) -> np.ndarray:
-        return self.port_from_target(p_T) + self.n_app * self.cfg.d_apex
+        return self.port_from_target(p_T) + self.n_cur * self.cfg.d_apex
 
     def _nonlinear_alpha(self, X: np.ndarray, pT: np.ndarray) -> np.ndarray:
         return np.linalg.norm(X[:, 0:3] - pT, axis=1) / self.rsum
@@ -200,7 +247,7 @@ class ScpNmpc:
         (non-linearised) cone / collision violations in place of the slacks."""
         c = self.cfg
         rel = X[1:, 0:3] - apex
-        cone_v = np.cos(c.cone_half_angle) * np.linalg.norm(rel, axis=1) + rel @ self.n_app
+        cone_v = np.cos(c.cone_half_angle) * np.linalg.norm(rel, axis=1) + rel @ self.n_cur
         alpha = self._nonlinear_alpha(X[1:], pT[1:])
         self.V["X"].value = X
         self.V["U"].value = U
@@ -223,14 +270,21 @@ class ScpNmpc:
         U = np.tile(u_trim, (N, 1))
         return X, U
 
-    def solve(self, x0: np.ndarray, x_tar_hat: np.ndarray, phase: int) -> tuple[np.ndarray, PlanInfo]:
+    def solve(self, x0: np.ndarray, x_tar_hat: np.ndarray, phase: int, R_T: np.ndarray | None = None,
+              standoff: float | None = None) -> tuple[np.ndarray, PlanInfo]:
+        """One NMPC step. R_T: measured target attitude [3.3]; standoff: aim this far beyond
+        the port along the axis (overrides the phase standoff; the supervisor's abort point,
+        always with the Phase-0 objective) [3.7]."""
         t_wall = time.perf_counter()
         c, P = self.cfg, self.P
 
+        self.set_target_attitude(R_T)
         pT = self.target_prediction(x_tar_hat)
         port = self.port_from_target(pT)
         apex = self.apex_from_target(pT)[1:]
-        p_aim = port - self.n_app * (c.standoff if phase == 0 else 0.0)
+        if standoff is None:
+            standoff = c.standoff if phase == 0 else 0.0
+        p_aim = port - self.n_cur * standoff
         u_raw = dyn.wind_trim(x0[9:12], c.g, self.K, x_tar_hat[3:6])
         u_trim = u_raw.copy()
         u_trim[0:2] = np.clip(u_trim[0:2], -c.max_tilt, c.max_tilt)
@@ -251,17 +305,32 @@ class ScpNmpc:
         P["x0"].value = x0
         P["p_aim"].value = p_aim
         P["apex"].value = apex
-        P["v_T"].value = x_tar_hat[3:6]
+        if c.target_predictor == "cv":
+            P["v_T"].value = x_tar_hat[3:6]
+        else:
+            vT = self.target_velocity_prediction(x_tar_hat)
+            P["v_T"].value, P["v_Tk"].value = vT[-1], vT[:-1]
         P["att_trim"].value = u_trim[0:2]
         P["u_trim"].value = u_trim
         P["rho_cone"].value = c.rho_cone if phase == 1 else 0.0
+        if c.port_on_target_body:
+            P["n_ax"].value = self.n_cur
+            P["apex_n"].value = apex @ self.n_cur
 
         solver_time, accepted, delta, status, converged = 0.0, 0, np.inf, "not_run", False
         ratio = c.trust_mode == "ratio"
         J_ref = self._true_cost(self.X_ref, self.U_ref, apex, pT) if ratio else None
         it = 0
+        t_iter = 0.0
         for it in range(1, c.max_scp_iters + 1):
-            self._set_linearisation(self.X_ref, self.U_ref, pT)
+            # real-time budget [4.2]: do not start an iteration that would end after it
+            if (c.scp_time_budget is not None and it > 1 and
+                    time.perf_counter() - t_wall + t_iter > c.scp_time_budget):
+                it -= 1
+                status = status if accepted == 0 else "budget"
+                break
+            t_it0 = time.perf_counter()
+            self._set_linearisation(self.X_ref, self.U_ref, pT, u_trim)
             P["r"].value = self.r
             try:
                 self.prob.solve(solver=cp.CLARABEL)
@@ -272,6 +341,7 @@ class ScpNmpc:
                 solver_time += self.prob.solver_stats.solve_time
             if status not in ("optimal", "optimal_inaccurate"):
                 self.r = max(0.5 * self.r, c.trust_r_min)
+                t_iter = time.perf_counter() - t_it0
                 continue
             Xn, Un = self.V["X"].value.copy(), self.V["U"].value.copy()
 
@@ -283,6 +353,7 @@ class ScpNmpc:
                 if rho < 0.0:
                     self.r = max(0.5 * self.r, c.trust_r_min)
                     status = "rejected"
+                    t_iter = time.perf_counter() - t_it0
                     continue                       # reject: keep the reference, shrink
                 if rho < 0.25:
                     self.r = max(0.5 * self.r, c.trust_r_min)
@@ -299,6 +370,7 @@ class ScpNmpc:
             # the plan must hold, otherwise re-linearise and replan.
             safe = (self._nonlinear_alpha(Xn[1:], pT[1:]).min() >= c.alpha_min - 1e-2 and
                     np.linalg.norm(Xn[1:, 0:3] - c.arr("p_obs"), axis=1).min() >= self.clear_obs - 1e-2)
+            t_iter = time.perf_counter() - t_it0
             if delta < c.scp_tol and safe:
                 converged = True
                 break
@@ -326,9 +398,14 @@ class ScpNmpc:
         )
         return u0, info
 
-    def _set_linearisation(self, Xr, Ur, pT):
+    def _set_linearisation(self, Xr, Ur, pT, u_trim=None):
         c, P, N = self.cfg, self.P, self.N
-        Gp_att, Gp_u, Gv_att, Gv_u, cpa, cva = self.model.linearise(Xr[:N], Ur)
+        if c.linearization == "hover":     # linear MPC baseline [4.7]: dynamics about the trim
+            Xh = Xr[:N].copy()
+            Xh[:, 6:9] = u_trim
+            Gp_att, Gp_u, Gv_att, Gv_u, cpa, cva = self.model.linearise(Xh, np.tile(u_trim, (N, 1)))
+        else:
+            Gp_att, Gp_u, Gv_att, Gv_u, cpa, cva = self.model.linearise(Xr[:N], Ur)
         for name, G in (("p_att", Gp_att), ("p_u", Gp_u), ("v_att", Gv_att), ("v_u", Gv_u)):
             for j in range(3):
                 P["G"][name][j].value = G[:, :, j]
@@ -339,7 +416,7 @@ class ScpNmpc:
         n, nf1 = _unit_rows(p - c.arr("p_obs"), fallback=np.array([0.0, 0.0, 1.0]))
         P["n_obs"].value = n
         P["rhs_obs"].value = n @ c.arr("p_obs") + self.clear_obs
-        n, nf2 = _unit_rows(p - pT[1:], fallback=-self.n_app)
+        n, nf2 = _unit_rows(p - pT[1:], fallback=-self.n_cur)
         self.n_normal_fb += nf1 + nf2
         P["n_col"].value = n
         P["rhs_col"].value = np.einsum("ij,ij->i", n, pT[1:]) + self.rsum * c.alpha_min
