@@ -1,4 +1,4 @@
-# sync_paper.md — Paper ↔ code reconciliation (Categories 1 and 2)
+# sync_paper.md — Paper ↔ code reconciliation (Categories 1–4)
 
 **Scope.** This report covers Category 1 of the review: the places where the AIM 2026 paper
 (*Nonlinear Model Predictive Control via Sequential Convex Programming for Drone-to-Drone
@@ -22,7 +22,10 @@ The AIM paper is not edited. Every **Journal** line below is an instruction for 
 manuscript.
 
 **Part I (§0–§5): Category 1**, paper vs code. **Part II (§6–§12): Category 2**, methods that were
-not done the right way, whatever the paper says. Part II supersedes Part I wherever the two
+not done the right way, whatever the paper says. **Part III (§13–§20): Category 3**, what the
+simulation must contain so that the first hardware experiments are safe. **Part IV (§21–§27):
+Category 4**, the essential updates (4a) and what makes the work excellent (4b), including the
+path to hardware. Part II supersedes Part I wherever the two
 differ: the Category 1 numbers in Part I describe the code as it stood after Category 1 (archived
 in `results/journal/category1/code/`), and §10 corrects two Category 1 conclusions.
 
@@ -996,6 +999,11 @@ Fewer iterations make the step 18 % faster on average. One step in 300 exceeded 
 
 ## 12. Reproducing Part II
 
+Since Category 3 the default `Config` is the full Category-3 stack. Add `--preset cat2` to every
+command below (`--preset legacy` already includes it). Both presets reproduce the stored runs
+bit-for-bit (checked: cases static 0 / linear 2, wind_cat1_methods σ = 0.5 seed 3, ablation euler
+linear seed 1; `tests/test_cat3.py`). The Category-2 code itself is commit `e726080` on this branch.
+
 ```bash
 cd simulation
 python -m pytest tests                                          # 9 tests (model, ZOH, linearisation, DPP, KF)
@@ -1026,3 +1034,1153 @@ Ablation runs before §8's instrumentation lack the four fallback columns; their
 (present) is 0 everywhere. `--preset legacy` = `config.LEGACY_METHODS`: Euler, 10 Hz position-only
 KF, PD attitude loop, no drag model, unscaled trust region, clearance 0.5 m. It keeps the
 Category 2 attitude convention (2.2 is a bug fix, not a method choice).
+
+---
+
+# Part III — Category 3: real-world translation (safe first hardware experiments)
+
+**Goal set by the authors.** The aim is not to copy reality into the simulation. It is to make
+sure nothing fatal happens when the method first flies: the simulation must contain whatever
+can make a hardware run fail or crash. The method stays the same: SCP-NMPC on the same reduced
+model.
+
+**Decision rule.**
+* Each real-world element is added on top of the Category-2 code.
+* The element **stays in the default** if docking still works well with it.
+* If docking fails, the element is not adopted. The failure, and exactly which element caused
+  it, is reported (§16).
+* Every element is a `Config` switch. `config.CAT2_METHODS` turns all of them off and reproduces
+  Category 2 bit-for-bit (§12).
+
+**Evidence.**
+* 1,070 seeded episodes in `results/journal/category3/`.
+* The ladder: the Category-2 code plus one more element per rung, cumulative, on a 4-condition
+  grid with 10 seeds each.
+* Each element alone on the Category-2 code.
+* The final stack on the paper's experiments (cases, cone, wind).
+* Sweeps of every new parameter.
+* Model-mismatch and supervisor stress tests.
+
+All metrics are on ground truth. New outcome classes (`metrics.py`):
+* **docked**: success, no unsafe event;
+* **safe abort**: the supervisor aborted, no unsafe event;
+* **timeout**;
+* **unsafe**: any of
+  * a physical mesh contact before capture;
+  * the obstacle hull breached;
+  * the chaser and target hull *spheres* overlapping before capture (α < 1);
+  * the chaser below 0.1 m;
+  * the chaser more than 0.3 m outside the fence (the arena wall).
+
+The 0.1 m hull spheres are about twice the CF2's real half-size. A sphere overlap is therefore a
+conservative near-miss, not a crash. Across all 1,070 episodes there was **no physical contact**.
+
+## 13. Summary
+
+### 13.1 Headline (10 seeds per condition)
+
+| | Category 2 code (ideal plant) | **Category 3 default (full stack)** |
+|---|---|---|
+| Static, σ = 0.1: docked | 10/10, 4.55 ± 0.09 s | **10/10, 4.94 ± 1.02 s** (9 of 10: 4.6 s; 1 aborted on a 0.25 s motion-capture gap and re-docked at 8.0 s) |
+| Linear, σ = 0.1: docked | 10/10, 4.58 ± 0.11 s | **10/10, 4.96 ± 1.02 s** |
+| Port error / relative speed at capture | 2.9 cm / 0.043 m/s | 2.7 cm / 0.062 m/s |
+| Peak cone violation (nominal) | 0.0° | 0.0° |
+| Min. obstacle distance (constraint 0.6 m) | 0.596 m | 0.589 m (hull contact 0.5 m) |
+| Control energy E | 21.9 | 23.5 |
+| Target tilt (peak) / chaser–target tilt at capture | 0° (no attitude) / 1.3° | 2.4° / 2.7° |
+| Downwash on the target (peak) | not modelled | 0.040 N (4 g) |
+| σ = 0.5 (static): docked / safe abort / unsafe | 10 / 0 / 0 | 9 / 1 / 0 |
+| σ = 1.0 (static): docked / safe abort / timeout / unsafe | 10 / 0 / 0 / 0 | 4 / 5 / 1 / 0 |
+| NMPC solve (idle, 1 core, after the first) | 42 ms mean, p95 55 ms | 42 ms mean, p95 57 ms, p99 62 ms |
+
+**What the table says.**
+* In indoor conditions (σ ≤ 0.3 m/s) the full real-world stack docks every time. Accuracy is
+  unchanged (2.7 cm), and there is no unsafe event and no contact.
+* In strong wind, Category 2 succeeds more often only because its plant is idealised and has no
+  arena.
+* With the realistic elements, the default stack converts every would-be unsafe episode at
+  σ ≤ 1.0 into a safe abort. The supervisor aborts mostly because the drifting target leaves the
+  7 × 5 m flight volume (§15.1).
+
+### 13.2 Verdicts
+
+| # | Element | Verdict | Default |
+|---|---|---|---|
+| 3.1 | Per-motor CF2.1 actuation (4 rotors with lag, 0.12 N each, firmware capping) | **Kept**: docking unchanged | on |
+| 3.2 | Stock Crazyflie firmware PID inner loop (replaces the SO(3) cascade); τ_rp re-identified as 0.15 s | **Kept**: safer than the cascade on this plant at σ = 1 | on |
+| 3.3 | Free-flying target (6-DoF CF2.1 with its own controller); port and cone fixed to its body, using its measured attitude | **Kept**: docking unchanged | on |
+| 3.4 | Downwash of the chaser on the target | **Kept for a chaser of ≤ ½ the target's weight**. **Not adopted for an equal-size pair: docking fails (§16, F1)** | on, `downwash_chaser_scale = 0.5` |
+| 3.5 | Latency: motion capture 10 ms, command 80 ms; model-based prediction over the latency | **Kept with compensation.** Without compensation docking fails (§16, F3) | on |
+| 3.6 | Motion-capture dropouts (5 %, bursts of 50 ms) | **Kept**: docking unchanged | on |
+| 3.7 | Geofence (planner constraints) + safety supervisor (abort / retry / give up / blind hover) | **Kept**: no cost at σ ≤ 0.3. Prevents every unsafe event in the stress tests | on |
+| — | Pre-dock hold at the standoff (remedy tried for F1) | **Not adopted**: never settles | removed |
+| — | "Outside the cone within 0.5 m" abort trigger | **Not adopted**: aborted far from any contact (F4) | replaced by the contact trigger |
+
+### 13.3 The three questions
+
+**(1) Downwash: how to model it, and is it worth it?**
+* **Model.** The chaser's wake is modelled as a free turbulent jet that carries the chaser's
+  thrust as momentum flux. It has a Gaussian profile whose width grows linearly with distance.
+  Each of the target's four rotor disks receives the flux it intercepts, as a force, and the
+  lever arms produce a torque (`environment.downwash_wrench`).
+* **Calibration.** One parameter, the spreading rate 0.085, was calibrated to the 9 g measured
+  between two Crazyflies 0.3 m apart (Shi et al., *Neural-Swarm*, ICRA 2020).
+* **Effect at the port.** A CF2-sized chaser pushes the target down with about 8 g, 30 % of its
+  weight. Your smaller chaser (half the target's weight) pushes with about 4 g.
+* **Is it worth it? Yes.** It is the single element that decides whether docking is possible:
+  * chaser ≤ ½ the target's weight: docking works (10/10 at σ = 0.1);
+  * 0.75: 5/10, with 2 unsafe;
+  * equal size: 1/10, with 8 unsafe.
+* **Mechanism.** The target sags under the wake, its altitude integrator pushes it back, and the
+  resulting bounce (±0.3 m/s) is chased out of phase through the 90 ms latency.
+* **Consequence for hardware.** "A smaller chaser docks from above" is not just convenient, it is
+  *required*. Keep the chaser's thrust at most half the target's weight, or Category 4 must make
+  the planner downwash-aware (§19).
+
+**(2) Are the chaser and target dynamics modelled to the fullest? Does that cost docking accuracy?**
+They are modelled to the fullest **in the plant**, and deliberately **not in the planner**.
+Docking accuracy does not drop.
+
+*Plant (what the simulation integrates: ground truth, MuJoCo RK4 at 500 Hz)*
+
+| | Chaser | Target |
+|---|---|---|
+| Body | Full 6-DoF rigid body, 27 g, CF2 inertia | Same (free joint; before Category 3 it was a kinematic mocap body) |
+| Actuation | 4 rotors at 32.5 mm × 32.5 mm (X configuration), each with a first-order lag of 50 ms, 0–0.12 N, yaw reaction torque 0.0070 m × thrust | Same |
+| On-board control | Stock firmware attitude PI → rate PID at 500 Hz, legacy mixer with capping | Same firmware loop, plus its own *distressed* outer loop: altitude hold (PID, 100 Hz) and a weak horizontal velocity loop toward v_base, so the wind makes it drift (gain 0.5, ~1.5 s) |
+| Aerodynamics | Quadratic body drag on the air-relative velocity (MuJoCo fluid model) + linear rotor drag (Förster 2015) | Same, **plus the chaser's downwash** (force and torque) |
+| Sensing | Noisy IMU and attitude at 500 Hz on board. Motion capture at 100 Hz to the ground station, 10 ms late, 5 % burst dropouts | Motion-capture pose (position **and attitude**), same delay and dropouts |
+
+*Planner model (what the NMPC predicts with)*
+
+| | Chaser | Target |
+|---|---|---|
+| States | 12: position, velocity, roll, pitch, collective thrust, disturbance | Position and velocity (KF), plus the measured attitude R_T |
+| Dynamics | Exact translational dynamics with linear drag. Attitude as the **closed-loop** first-order lag of the inner loop (τ_rp = 0.15 s, identified on the plant: least squares 0.148 s). Thrust lag 50 ms. Disturbance constant over the horizon | Constant velocity. Port and docking axis rigidly attached to the body at the measured attitude, held over the horizon |
+| Discretisation | Exact ZOH, linearised per SCP iteration | — |
+
+*Why the planner does not use the full model.*
+* At 10 Hz only the closed-loop attitude matters. The rotational dynamics are 100× faster and the
+  firmware owns them.
+* A rigid-body model in the SOCP would add 6 states and the quaternion nonlinearity. That would
+  push the solve past the real-time budget (now 42 ms mean, 62 ms p99, against a 70 ms
+  deadline).
+* What the reduced model misses (motor-level effects, downwash, the target's own control) is
+  absorbed by the disturbance estimate and by feedback.
+
+*Does accuracy suffer?* No:
+* port error 2.9 → 2.7 cm;
+* time to capture 4.55 → 4.6 s nominal;
+* the ladder rungs that add the full plant dynamics (V1–V3, §15.1) are indistinguishable from
+  Category 2 at σ ≤ 0.5.
+
+What the full models cost is time in strong wind (σ = 0.5: 5.4 → 6.2 s with the quad target). In
+short: both are done, the plant at full fidelity and the planner reduced, with the reduction
+justified by these numbers.
+
+**(3) The inner PID loop: why, is it still there, is it required?**
+* **History.**
+  * The paper used a PD loop on Euler angles (saturating, Category 1).
+  * Category 2 replaced it with an SO(3) angle → rate cascade.
+  * Category 3 replaces it, by default, with the **stock Crazyflie firmware PID**
+    (`crazyflie.CfPid`).
+* **Why it exists.** It is **required**. A quadrotor's attitude is open-loop unstable, and the
+  NMPC runs at 10 Hz on a ground PC. Attitude must be stabilised at ≥ 250–500 Hz *on board*:
+  radio latency alone (≥ 10 ms) rules out off-board attitude control.
+* **On hardware you do not write this loop.** The NMPC sends (roll, pitch, yaw rate = 0,
+  thrust) setpoints over the radio (`crazyflie.cflib_setpoint`), and the firmware PID tracks
+  them.
+* **Role in simulation.** It stands in for the firmware. That is why the default is now the
+  firmware's own structure and gains (verified against `platform_defaults_cf2.h`):
+  * attitude kp 6, ki 3;
+  * rate kp 250, ki 500, kd 2.5.
+
+  Simulating the loop that will actually fly changed two things:
+  * The NMPC's attitude time constant had to be re-identified: 0.15 s, not 0.10.
+  * The firmware PID is *safer* than our cascade on the per-motor plant. At σ = 1, the cascade
+    gave 3/10 hull-sphere overlaps (α = 0.60) and the firmware PID none (§15.1, V1 vs V2).
+
+## 14. Item by item
+
+### 14.1 (3.1) Per-motor CF2.1 actuation — `cf2.xml` (motor1–4), `crazyflie.py`, `Config.plant_actuation`
+
+**Before.** The chaser was actuated by one ideal collective-thrust actuator and three torque
+motors. Torque was instantaneous and limited to ±1 mN·m, which is about 4–9× below a CF2.
+
+**Now.** Four rotor actuators at the CF2.1 motor positions (arm 46 mm):
+* each with the 50 ms motor lag of Category 2;
+* 0–0.12 N each (firmware `THRUST_MAX` of the CF2.1);
+* yaw reaction torque `THRUST2TORQUE` × thrust.
+
+Roll and pitch torque now comes from thrust *differences*, with the real lever arms, saturation
+and lag. A wrench command is allocated by the inverse mixing matrix, followed by the firmware's
+*capping*: if a motor would exceed 0.12 N, all four are lowered, sacrificing collective thrust
+to keep the torque.
+
+The NMPC's collective limit stays at 0.35 N (12.96 m/s²), against 0.48 N available. That leaves
+**27 % of the thrust in reserve for attitude control**, and is why saturation stays rare: the
+motors are at a limit in 1.8–2.0 % of inner-loop steps with the firmware PID, and 4–6 % with the
+cascade.
+
+**Result.** Docking at σ ≤ 0.5 is unchanged:
+* 4.56 s vs 4.55 s;
+* port error 2.8 cm;
+* energy +20 %, because thrust differences waste collective thrust.
+
+### 14.2 (3.2) Firmware PID inner loop — `crazyflie.CfPid`, `Config.attitude_ctrl = "cf_pid"`, `tau_rp = 0.15`
+
+**Firmware structure reproduced.**
+* Euler attitude errors (deg) pass through PI loops → body-rate setpoints (deg/s).
+* The rate errors pass through PID loops (30 Hz D-term filter, int16 output clamp) → roll,
+  pitch and yaw commands in PWM units.
+* The legacy mixer `m = T ∓ r/2 ± p/2 ± y` and capping follow.
+* With battery compensation the commands map linearly onto 0–0.12 N.
+* Yaw is held at 0, as with a yaw-rate setpoint of 0.
+
+**Identification** (`tools/identify_plant.py`):
+
+| Inner loop on the per-motor plant | Step response | First-order fit |
+|---|---|---|
+| Firmware PID | t63 = 0.146 s; 6.4 % slow overshoot from the attitude integrator | least-squares τ = 0.148 s |
+| SO(3) cascade | follows τ_rp by construction | 0.146 s at τ_rp = 0.15 |
+
+`Config.tau_rp = 0.15`, so the NMPC model matches the loop that flies. With a mismatched
+τ_rp = 0.10, success at σ = 0.5 drops from 9/10 to 8/10 (§15.7).
+
+**Signs.**
+* `tests/test_cat3.py` checks that a positive roll or pitch error produces a positive body
+  torque.
+* `cflib_setpoint` documents the firmware pitch-sign convention, which must be bench-checked
+  with the props off (§17).
+
+### 14.3 (3.3) Free-flying target with attitude — `scene_quad_target.xml`, `environment.QuadTarget`, `planner.set_target_attitude`
+
+**Target model.** A second CF2.1 with the same actuation and firmware loop. Its distressed outer
+loop:
+* holds altitude (PID; kp 16, kd 7, ki 8);
+* holds only weakly its horizontal velocity v_base: a_xy = k_v (v_base − v) + K v_base, with
+  k_v = K.
+
+Wind acts on it *physically*, through body and rotor drag. Its steady drift
+v = v_base + K/(k_v + K) w therefore equals the Category-2 kinematic model (gain 0.5), with a
+time constant of 1/(k_v + K) ≈ 1.5 s. Its attitude, sag and bounce are now real.
+
+**Planner.**
+* The port is body-fixed, p_port = p_T + R_T(−n_app d_port), and so is the docking axis,
+  R_T n_app.
+* R_T is the motion-capture attitude, held constant over the horizon.
+* In the SOCP the cone axis is a Parameter. The apex enters through the precomputed n·apex, so
+  the subproblem stays DPP.
+
+**Success, cone and metrics** use the target's true body port and port velocity
+(v_T + ω × r).
+
+**Result.**
+* Target tilt ≤ 2.5° at σ = 1; chaser–target tilt at capture 0.7–1.9°.
+* Docking unchanged at σ = 0.1 (4.64 s). At σ = 0.5–1.0 the cone violation is *lower* than with
+  the kinematic target (2.7° vs 7.9° at σ = 0.5). The physically drifting target is smoother.
+
+### 14.4 (3.4) Downwash — `environment.downwash_wrench`, `Config.downwash*`
+
+The model and its calibration are given in §13.3(1). Force at the port and in the simulation:
+
+| Chaser | Force on the target at the port | Share of target weight |
+|---|---|---|
+| CF2-sized (scale 1.0) | 8 g | 30 % |
+| Default (scale 0.5, the intended smaller chaser) | 4 g | 15 % |
+
+Peak in the episodes: 0.040–0.050 N.
+
+Neglected, with reasons:
+* the target's wake on the chaser above it: nil;
+* the ground effect of the target's top surface on the chaser: (r_prop / 4z)² ≈ 10⁻³;
+* turbulence and unsteadiness of the wake.
+
+The strength sweep (§15.4) is the key result.
+
+### 14.5 (3.5) Latency and its compensation — `sim.py`, `sensing.DelayLine`, `Config.mocap_delay / cmd_delay / latency_comp`
+
+**Timing model.**
+* The ground-station estimator receives every 100 Hz frame (both poses, IMU telemetry)
+  10 ms late.
+* The command computed from it becomes active on board 80 ms after the measurement it used:
+  70 ms solve deadline + 10 ms radio.
+* The firmware loop keeps the previous setpoint until then.
+
+**Compensation.** The 12-state x̂ is predicted over the whole latency, from the delayed frame
+time to the moment the new command takes effect (90 ms in 9 exact-ZOH steps), using the commands
+already sent. The target is predicted at constant velocity. The NMPC then plans from the state
+at which its first input will actually act.
+
+**The deadline is consistent with the measured timing.** Idle, one core, after the first solve:
+* mean 42 ms, p95 57 ms, p99 62 ms, max 98 ms;
+* 0.33 % of steps exceed 70 ms.
+
+The first solve of an episode costs 170 ms (cold start). On hardware it happens while hovering,
+before the approach. An overrun on hardware must apply the next input of the previous plan (F1
+of §8). That belongs in the hardware interface (Category 4), not in the deterministic simulation.
+
+### 14.6 (3.6) Motion-capture dropouts — `sensing.BurstDropout`, `Config.dropout_rate / dropout_burst`
+
+Each body's frames are lost through a Gilbert–Elliott process (defaults 5 %, mean burst 50 ms).
+The KF predicts through a gap. The chaser's IMU keeps updating velocity and disturbance, so its
+position drifts slowly. A gap longer than 0.15 s (chaser) or 0.3 s (target) triggers the
+supervisor.
+
+### 14.7 (3.7) Geofence and safety supervisor — `planner.py`, `safety.py`, `Config.geofence / sup_*`
+
+**Geofence.**
+* Box constraints on every planned position: x ∈ [−3.5, 3.5], y ∈ [−2.5, 2.5], z ≤ 2.5 m, plus
+  the floor z ≥ 0.2 m of Category 2.
+* **Set the box to your arena minus 0.3 m.**
+* The plan therefore never leaves the arena. An excursion beyond the fence + 0.3 m is classed
+  unsafe. The largest seen in any episode was 0.03 m.
+
+**Supervisor** (10 Hz, on estimates only). Modes: DOCK, ABORT, GIVE_UP, BLIND.
+
+ABORT
+* *Action:* fly to the abort point, 0.6 m above the port along the docking axis.
+* *Planner:* Phase-0 objective, no cone. Obstacle, collision, floor and fence constraints stay
+  active.
+* *Retry:* after 1 s near the abort point with no trigger active.
+* *Limit:* after 3 aborts, GIVE_UP: hold at the abort point; the operator lands.
+
+BLIND
+* *When:* the chaser's own position has been lost for more than 0.5 s.
+* *Action:* level attitude, hover thrust from the disturbance estimate.
+* *Exit:* when the fix returns, ABORT.
+
+Triggers:
+
+| Trigger | Fires when |
+|---|---|
+| `fence` | the chaser estimate is more than 0.1 m beyond the fence |
+| `target_out` | the port is outside the fence: no docking outside the arena |
+| `pos_stale` | the chaser fix is older than 0.15 s, or the target fix older than 0.3 s |
+| `planner` | a planner fallback (no accepted SCP iterate) for 3 steps in a row |
+| `closing` | within 0.5 m of the port, the approach speed along the axis exceeds 1 m/s |
+| `contact` | the hull spheres are about to touch (α < 1) while the chaser is more than 0.1 m off the axis |
+| `target` | the target tilt exceeds 30° or its speed exceeds 1.5 m/s: not dockable |
+
+All supervisor events are logged (`meta["supervisor_events"]`, the runs.csv `abort_triggers`).
+
+### 14.8 Plant-mismatch and stress options (tests only)
+
+`Config.plant_mass_scale`, `plant_thrust_scale` and `target_fail_time` modify the plant only.
+The controller keeps the nominal values.
+
+## 15. Results (`results/journal/category3/`; 10 seeds per level)
+
+### 15.1 The ladder: one element at a time, cumulative (`cat3_ladder/`, figure `ladder_outcomes.png`)
+
+Docked / safe abort / timeout / unsafe; mean time to capture over docked episodes.
+
+| Rung (adds) | Static σ 0.1 | Linear σ 0.1 | Static σ 0.5 | Static σ 1.0 |
+|---|---|---|---|---|
+| V0 Category 2 | 10/0/0/0, 4.55 s | 10/0/0/0, 4.58 s | 10/0/0/0, 5.41 s | 10/0/0/0, 7.29 s |
+| V1 + motors (cascade) | 10/0/0/0, 4.56 | 10/0/0/0, 4.57 | 10/0/0/0, 5.38 | 7/0/0/**3**, 8.61 (α ≥ 0.60) |
+| V2 + firmware PID | 10/0/0/0, 4.61 | 10/0/0/0, 4.63 | 10/0/0/0, 5.93 | 10/0/0/0, 9.05 |
+| V3 + quad target, body port | 10/0/0/0, 4.64 | 10/0/0/0, 4.67 | 10/0/0/0, 6.21 | 10/0/0/0, 7.04 |
+| V4 + downwash (½-weight chaser) | 10/0/0/0, 4.49 | 10/0/0/0, 4.53 | 10/0/0/0, 5.75 | 9/0/0/**1**, 8.92 (α = 0.99) |
+| V5 + latency (compensated) | 10/0/0/0, 4.58 | 10/0/0/0, 4.64 | 10/0/0/0, 7.53 | 7/0/0/**3**, 9.78 (α ≥ 0.95) |
+| V6 + dropouts | 10/0/0/0, 4.62 | 10/0/0/0, 4.64 | 10/0/0/0, 8.70 | 7/0/1/**2**, 8.09 (α ≥ 0.94) |
+| **V7 + geofence, supervisor (= default)** | **10/0/0/0, 4.94** | **10/0/0/0, 4.96** | **9/1/0/0, 8.62** | **4/5/1/0, 11.6** |
+
+Every unsafe event here is a hull-*sphere* overlap with no contact. The cone violation (peak, in
+DOCK mode) rises from 0° (all rungs at σ = 0.1) to 15.8° at σ = 0.5 with latency and dropouts.
+
+**Reading the ladder.**
+* At σ ≤ 0.5 no element costs a dock.
+* At σ = 1 the realistic elements (latency, dropouts) produce near-misses.
+* The supervisor converts all of them into safe aborts. Of the 10 episodes at σ = 0.5–1 in
+  which it aborted, 8 are `target_out` (the target drifted out of the 7 × 5 m arena, and the
+  chaser correctly refused to follow it) and 2 are `pos_stale`.
+
+The single abort at σ = 0.1 (seed 8, static and linear) is a 0.25 s motion-capture gap. The
+chaser retreated, retried, and docked at 8.0 s.
+
+**Each element alone on the Category-2 code** (`cat3_only/`, `only_outcomes.png`):
+* motors (cascade): unsafe at σ = 1 (3/10, sphere overlaps);
+* firmware PID: 10/10 at every level;
+* quad target: 10/10 everywhere;
+* latency: at σ = 1, 7 clean docks, 1 dock with a sphere overlap, 2 timeouts;
+* dropouts: 10/10 docks, 1 of them with a sphere overlap at σ = 1;
+* supervisor + fence on the Category-2 plant: 9/10 at σ = 0.5, 3/10 at σ = 1. The remainder are
+  safe aborts; 1 overlap occurred with the kinematic target.
+
+### 15.2 Paper experiments on the default stack (`cases/`, `cone/`, `wind/`, `wind_comparison.png`)
+
+* **Cases:** in the §13.1 table.
+* **Cone sweep.** 10/10 at 10/20/30/40°, all at 4.9 s. Peak violation 7.5° at 10° (Category 2:
+  4.4°), 3.3° at 20°, 0° at 30–40°.
+* **Wind (static):**
+
+| σ (m/s) | 0.1 | 0.3 | 0.5 | 1.0 | 1.5 | 2.0 |
+|---|---|---|---|---|---|---|
+| docked | 10 | 10 | 9 | 4 | 1 | 0 |
+| safe abort | 0 | 0 | 1 | 5 | 8 | 7 |
+| timeout | 0 | 0 | 0 | 1 | 0 | 1 |
+| unsafe (sphere overlap, no contact) | 0 | 0 | 0 | 0 | 1 | 2 |
+| time to capture (s) | 4.94 | 5.00 | 8.62 | 11.6 | 4.9 | — |
+
+Category 2 docked 10/10 up to σ = 1 and 7/10 at σ = 1.5–2. The difference is the realistic
+elements plus the arena. The comparison figure overlays both. **Docking with gusts above
+~0.5 m/s is outside the safe envelope of the method on this hardware.** Indoor flight (σ ≤ 0.3)
+is inside it.
+
+### 15.3 Category 2 vs Category 3 attribution at σ = 1.0
+
+Rows from §15.1. Causes, in order of effect:
+
+| Element | Effect at σ = 1.0 | Settled by |
+|---|---|---|
+| Arena (`target_out`) | the target leaves the arena | supervisor |
+| Latency | 3 near-misses (with compensation) | supervisor |
+| Dropouts | 2 near-misses | supervisor |
+| SO(3) cascade on the motor plant | 3 near-misses | firmware PID: none |
+| Downwash | 1 near-miss | — |
+
+### 15.4 Downwash strength = chaser size (`downwash/`; full stack)
+
+| Chaser thrust / CF2 thrust | 0 | 0.25 | **0.5** | 0.75 | 1.0 (equal CF2s) |
+|---|---|---|---|---|---|
+| σ = 0.1: docked / unsafe | 10 / 0 | 10 / 0 | **10 / 0** | 5 / 2 | **1 / 8** |
+| σ = 0.5: docked / unsafe | 10 / 0 | 10 / 0 | **9 / 0** | 3 / 5 | **0 / 9** |
+| peak force on the target | 0 | 0.02 N | 0.04 N | 0.075 N | 0.105 N |
+| peak target tilt | 0.4° | 0.9° | 2.4° | 4.8° | 8.1° |
+
+**Outlier.** In one episode (0.25, σ = 0.5, seed 7) the obstacle margin was breached by 6 cm:
+minimum distance 0.539 m against a 0.6 m constraint. The hull stayed 3.9 cm clear. This is
+tracking error under latency in gusts; it is the largest margin breach in Category 3.
+
+### 15.5 Latency (`latency/`; full stack, σ = 0.5)
+
+| Command delay (ms) | 0 | 40 | **80** | 120 | 160 |
+|---|---|---|---|---|---|
+| with compensation: docked / unsafe | 10 / 0 | 10 / 0 | **9 / 0** | 8 / 1 | 4 / 1 |
+| without compensation: docked / unsafe | 10 / 0 | 10 / 0 | 3 / 2 | 0 / 6 | 0 / 3 |
+
+**The prediction over the latency is mandatory** above ~50 ms. With it, the method tolerates
+120 ms; without it, 80 ms already fails. Without compensation the energy rises from 34 to 125
+(at 80 ms) and to 408 (at 120 ms): the chaser oscillates.
+
+### 15.6 Dropouts (`dropout/`; full stack, σ = 0.5)
+
+| Loss rate, burst | 0 | 5 %, 50 ms | 10 %, 50 ms | 20 %, 50 ms | 5 %, 200 ms | 10 %, 400 ms |
+|---|---|---|---|---|---|---|
+| docked / safe abort / unsafe | 8/2/0 | 9/1/0 | 9/1/0 | 9/1/0 | 6/3/1 | 5/5/0 |
+| aborts / give-ups | 3 / 0 | 3 / 0 | 5 / 0 | 7 / 0 | 16 / 1 | 33 / 5 |
+
+Short gaps do not matter: the IMU-aided KF bridges them. Long outages (200–400 ms bursts) halve
+the docking rate through aborts and give-ups, but stay safe except for 1 sphere overlap.
+
+The 0 %-loss column has 2 safe aborts against 1 at 5 %. This is chance: the dropout draws change
+the trajectory, and the aborts are `target_out`.
+
+### 15.7 Model mismatch (`mismatch/`; full stack, σ = 0.5; the controller assumes the nominal CF2)
+
+| Mismatch | Nominal | Mass +10 % | **Mass +20 %** | Thrust −10 % | τ_rp 0.10 | τ_rp 0.20 | No drag model |
+|---|---|---|---|---|---|---|---|
+| docked / safe abort / unsafe | 9/1/0 | 8/2/0 | **7/0/3** | 9/1/0 | 8/2/0 | 9/1/0 | 9/1/0 |
+| motors saturated | 1.8 % | 3.6 % | 8.0 % | 4.4 % | 2.9 % | 2.3 % | 2.0 % |
+
+The disturbance estimate absorbs up to +10 % mass and −10 % thrust. **+20 % mass is unsafe:**
+3 sphere overlaps down to α = 0.54, and an 8 % motor-saturation rate. A docking mechanism that
+adds 5 g to a 27 g chaser is exactly that case. **Weigh the flying vehicle and set the mass**
+(§17).
+
+### 15.8 Stress tests: is the supervisor worth it? (`stress/`; full stack, σ = 0.1)
+
+| Scenario | Supervisor | Docked / safe abort / unsafe | Notes |
+|---|---|---|---|
+| Target loses power at 3 s (falls to the floor) | on | 10/0/0, 8.8 s | aborts on `target` (speed > 1.5 m/s) while it falls; re-approaches once it is at rest on the floor |
+| Same | off | 10/0/0, 5.5 s | chases the falling target down to 0.24 m |
+| Motion-capture outages, 10 % × 0.4 s | on | 8/2/0, 8.9 s | 25 aborts (`pos_stale`; `pos_lost` → blind hover), 2 give-ups |
+| Outages, 20 % × 0.6 s | on | 3/7/0, 8.7 s | 47 aborts, 7 give-ups |
+| Same | off | 9/0/**1**, 5.7 s | peak cone violation 43°, 1 sphere overlap (α = 0.98) |
+
+**Verdict.** The supervisor trades docking rate and time for safety, as intended. With
+motion capture this broken (20 % of frames, in 0.6 s bursts), it docks 3/10 and gives up
+safely in the rest. Without it, the chaser docks 9/10 but flies blind into a 43° cone violation
+and a near-miss. In every stress test with the supervisor on, nothing unsafe happened. Without
+it, the chaser also descends after a falling target.
+
+Give-up is final: a lost-position (BLIND) episode after a give-up returns to GIVE_UP, never to a
+retry. An earlier version re-entered ABORT and then DOCK; that was found while checking these
+numbers and fixed before they were produced.
+
+## 16. What failed, and exactly which element caused it
+
+**F1 — Downwash with a chaser of the target's size (`downwash_chaser_scale = 1.0`)**
+* *Result:* docking fails under latency. 1/10 docked at σ = 0.1 (8 unsafe); 0/10 at σ = 0.5
+  (9 unsafe).
+* *Where exactly:* without latency it still docks (3/3, slowly), and latency without downwash
+  docks. Only the **combination** of an 8 g wake with the 90 ms loop latency fails.
+* *Mechanism:* the wake makes the target sag up to 12 cm and bounce at ±0.3 m/s. The relative
+  speed never stays under ε_v = 0.15 m/s for 0.5 s.
+* *Remedies tried, both failed:*
+  * a faster target filter (q_a = 1, 5): 0/4 each;
+  * a pre-dock hold at the standoff: 0/4. The target bounces even there, so the chaser never
+    settles. The code was removed.
+* *Adopted:* the scenario of a smaller chaser, at half the target's weight (`downwash_chaser_scale
+  = 0.5`). The threshold is between 0.5 (works) and 0.75 (5/10).
+
+**F2 — SO(3) cascade on the per-motor plant at σ = 1**
+* *Result:* 3/10 sphere overlaps, α down to 0.60, with the target sinking to 0.3 m.
+* *Not a problem in the default:* the firmware PID that replaces it has none.
+* *Status:* the cascade is kept only as an option, e.g. for custom firmware.
+
+**F3 — Latency without compensation**
+* *Result:* at 80 ms, 3/10 docked with 2 unsafe; at 120 ms, 0/10 with 6 unsafe.
+* *Fix:* the prediction over the latency (§14.5) is part of the default.
+
+**F4 — First supervisor design: two triggers removed**
+* *"Outside the cone within 0.5 m":* at σ ≥ 0.5 it aborted far from any contact. In the episodes
+  where it fired, the minimum chaser–target separation was α ≥ 1.08: no near-miss. The trigger cost
+  docks without preventing anything. **Replaced** by the `contact` trigger: hulls about to touch while off-axis.
+* *Fence on the chaser estimate:* overshoots of a few centimetres at the fence counted. **Fixed**
+  with a 0.1 m tolerance and the `target_out` trigger, which refuses to dock outside the arena.
+
+**F5 — Plant mass +20 % unaccounted** (§15.7)
+* Unsafe in 3/10. This is a procedure requirement, not a code change (§17).
+
+**F6 — Wind above σ ≈ 0.5 m/s with the realistic elements**
+* Success falls to 4/10 at σ = 1, through safe aborts.
+* This is not a failed element; it is the honest envelope. The Category 2 numbers above σ = 0.5
+  hold only for the idealised plant without an arena.
+
+## 17. Hardware checklist (before the first docking flight)
+
+1. **Weigh the chaser with the docking mechanism, battery and markers.** Set the mass in
+   `cf2.xml` (and the target's in `target_cf2_quad.xml`), then re-run
+   `tools/identify_plant.py` and the cases sweep. The mismatch limit is +10 %; +20 % is unsafe
+   (F5).
+2. **Identify τ_rp of the flashed firmware.** Log `stabilizer.roll` against the setpoint for 5°
+   steps; least-squares first-order fit → `Config.tau_rp`. The simulation value 0.148 s assumes
+   default gains and a 50 ms motor lag.
+3. **Sign check, props off.** Send +5° pitch through `cflib_setpoint`: the *rear* motors must
+   speed up (nose down, thrust towards +x). Then roll: the left (+y) motors. Fix `pitch_sign`
+   before anything flies.
+4. **Measure the latency** (motion capture → PC, PC → vehicle) and set `mocap_delay` and
+   `cmd_delay`. Never fly with `latency_comp = False`.
+5. **Solve deadline.** Warm up the solver while hovering (the first solve costs 170 ms). In the
+   flight interface, send the previous plan's next input if a solve misses its deadline (planner
+   fallback F1).
+6. **Geofence = your arena minus 0.3 m**, supervisor on. Test every trigger by hand (occlude the
+   markers, carry the target out of the fence) with the chaser hovering high.
+7. **Chaser ≤ ½ the target's weight**, or do not dock from above (F1). Fly the chaser over a
+   hovering target at 0.6 m, then at 0.4 m, before the first descent, and log the target's sag.
+8. **Wind:** indoor air only (σ ≤ 0.3 m/s). No fans.
+9. **Staging:** first a static target on a stand (`target_model = "kinematic"` is the matching
+   simulation), then a hovering target, then the linear case.
+10. **Emergency stop** on a key (cflib `send_stop_setpoint`), independent of the supervisor. On
+    GIVE_UP or a long BLIND, land.
+
+## 18. Additional features added in Category 3 (beyond the requested items)
+
+* **Geofence** as planner constraints. **Supervisor** with abort-to-standoff, retry, give-up and
+  blind hover, and its stress tests (target power loss, long outages).
+* `crazyflie.cflib_setpoint`: the NMPC input → the radio setpoint (deg, deg, deg/s, thrust units)
+  for battery-compensated firmware.
+* **Outcome classes and safety metrics** (`metrics.py`):
+  * docked / safe abort / timeout / unsafe;
+  * physical contact vs. hull-sphere overlap;
+  * geofence excess;
+  * motor saturation;
+  * downwash force;
+  * target tilt;
+  * chaser–target tilt at capture;
+  * longest motion-capture gap.
+* **Robustness sweeps** for latency, dropouts, downwash strength and plant mismatch
+  (`run_experiments.py --sweep latency | dropout | downwash | mismatch | stress | cat3_ladder |
+  cat3_only`).
+* Labelled sweep levels.
+* `--set` / `--preset` in `run_case.py`.
+* `tools/plot_outcomes.py` (the outcome figures).
+* `tools/identify_plant.py`: the least-squares τ_rp for every inner loop.
+* **Presets.** `CAT2_METHODS` (bit-for-bit Category 2) and `LEGACY_METHODS` (Category-1
+  methods); the Category-2 code itself is commit `e726080`.
+* 8 new tests (17 in total): allocation and capping, firmware-PID torque signs, setpoint
+  conversion, downwash calibration and geometry, delay line, dropout statistics, the supervisor
+  state machine, the attitude-aware port and DPP, and Category-2 reproduction.
+* Plot 10 per episode (`10_real_world.png`): target attitude, downwash force, motion-capture gaps
+  and supervisor mode.
+* The viewer cone tilts with the target.
+
+## 19. What remains (Category 4 candidates)
+
+* **Downwash-aware planning**, so that equal-size vehicles can dock (F1). Options:
+  * predict the wake force on the target and the target's sag in the target model;
+  * approach along a tilted axis or from the side;
+  * a slower final descent that lets the target's altitude loop settle.
+* **Flight interface** (ROS 2 / cflib): deadline handling, warm start, the supervisor's land
+  command, logging.
+* **Higher wind envelope:** gust preview or a disturbance model over the horizon (d is constant
+  now); waiting at the standoff for a lull before Phase 1.
+* **Mechanical capture:** latch model, contact forces, the tolerance of the 2–4° chaser–target
+  tilt at capture.
+* **Relative sensing** without motion capture; battery-voltage effects on the thrust map.
+* **Hardware validation** of the downwash model and of τ_rp.
+
+## 20. Reproducing Part III
+
+```bash
+cd simulation
+python -m pytest tests                                   # 17 tests
+python tools/identify_plant.py                           # drag, motor lag, tau_rp per inner loop
+O=../results/journal/category3
+for s in cat3_ladder cat3_only cases cone wind downwash latency dropout mismatch stress; do
+  python run_experiments.py --sweep $s --trials 10 --out $O
+done
+python tools/plot_outcomes.py $O/cat3_ladder --out $O/ladder_outcomes.png
+python tools/plot_outcomes.py $O/cat3_only   --out $O/only_outcomes.png
+python tools/compare_sweeps.py ../results/journal/category2/wind $O/wind \
+  --labels "Category 2 (ideal plant, no arena)" "Category 3 (full stack, 7x5 m arena)" --out $O/wind_comparison.png
+python run_case.py --case static --set dropout_rate=0.2 dropout_burst=60.0     # supervisor in action
+python run_case.py --case static --set target_fail_time=3.0 --viewer          # target power loss
+python run_case.py --case static --set downwash_chaser_scale=1.0              # F1 (equal-size pair)
+```
+
+About 25 minutes on 11 cores. The idle timing in §14.5 is from `run_episode` on one core
+(`OMP_NUM_THREADS=1`), 3 seeds × 2 cases.
+
+
+---
+
+# Part IV — Category 4: essential updates (4a) and what makes the work excellent (4b)
+
+**Scope.** These are the two lists of the first review report:
+* **4a (required):** whatever the work cannot do without;
+* **4b (would make it excellent):** whatever makes it stand out in the journal.
+
+Most items on both lists were already done in Categories 1–3; §21.3 audits each one. This part
+implements the rest, adds what proved essential while doing so, and reports the results.
+
+**Decision rule** (unchanged from Category 3):
+* A change stays in the default only if docking still works well with it.
+* A failure is reported with the exact change that caused it (§24).
+* Every change is a `Config` switch. `config.CAT3_METHODS` turns all of them off and reproduces
+  Category 3 bit-for-bit (test `test_cat3_preset_reproduces_category3`; identical trajectory
+  hashes).
+
+**Evidence.**
+* 650 seeded Monte-Carlo episodes in `results/journal/category4/` (10 seeds per level), plus
+  600 in the controller comparison (20 seeds per cell, §23.3b).
+* 70 software-in-the-loop flights of the real-time runner.
+* All metrics on ground truth, with the outcome classes of Part III.
+* Physical contacts in the 650 episodes: **none with SCP-NMPC**. One each with the PID and LQR
+  baselines, at σ = 0.5. In the 600-episode comparison: none with SCP-NMPC, 3 each with PID and LQR.
+
+## 21. Summary
+
+### 21.1 Headline (10 seeds per condition, σ in m/s)
+
+| | Category 3 default | **Category 4 default** |
+|---|---|---|
+| Static, σ = 0.1: docked, time | 10/10, 4.94 ± 1.02 s | **10/10, 5.13 ± 1.03 s** |
+| Linear, σ = 0.1: docked, time | 10/10, 4.96 ± 1.02 s | **10/10, 5.21 ± 1.06 s** |
+| Port error / relative speed at capture | 2.7 cm / 0.062 m/s | 3.7 cm / 0.057 m/s |
+| Gusts σ = 0.5 / 1.0 / 1.5 / 2.0: docked | 9 / 4 / 1 / 0 | **10 / 5 / 6 / 2** |
+| Gusts σ ≤ 2.0: unsafe episodes | 3 (of 60) | **0** (of 60) |
+| Chaser at 90° yaw (yaw never corrected) | crashes into the fence (yaw-frame bug, §22.1) | **10/10 docked** |
+| ¾-size chaser, σ 0.1 / 0.5 | 5 docked, 2 unsafe / 2 docked, 5 unsafe | **9 docked, 0 unsafe / 9 docked, 0 unsafe** |
+| Equal-size chaser (σ 0.1 / 0.5): unsafe | 9 / 8 | **0 / 0** (but only 2 / 4 dock: G3) |
+| Circling target (0.3 m/s): docked | 1/10 | **9/10** |
+| Weaving target: docked | 9/10 | **10/10** |
+| Keyed latch, target turning 10°/s: yaw error at capture | not modelled (101°) | **6.5°** (tolerance 10°) |
+| Runs on hardware | no | real-time runner with cflib / Crazyswarm2 links; SIL-tested |
+
+**What the table says.**
+* The Category-4 default is the Category-3 stack plus three changes: yaw-rate setpoints in the
+  firmware's yaw frame, the target's cooperative downwash feed-forward, and the flight runner.
+* It docks in every indoor condition. In wind it docks more often, and it has no unsafe episode
+  at any gust level up to 2 m/s.
+* The cost is 1 cm of port error (3.7 cm, inside the 5 cm tolerance) and 0.2 s of docking time
+  at σ = 0.1.
+* SCP-NMPC is the only controller with no unsafe episode on the baseline grid (§23.3) and in
+  the 600-episode head-to-head comparison (§23.3b), where it docks 103/120 against PID's 106/120
+  with 14 unsafe.
+
+### 21.2 Verdicts
+
+| # | Change | Verdict | Default |
+|---|---|---|---|
+| 4.1 | Yaw: tilt converted into the firmware's yaw frame; yaw commanded as a rate | **Essential.** Without it a vehicle at 90° yaw is unsafe 10/10 | on |
+| 4.2 | Real-time budget per NMPC step | **Essential for flight.** SIL deadline misses 35–57 % → 1 % | on in the runner (0.8 × deadline); off in Monte-Carlo |
+| 4.3 | Plant / ground-station split | **Kept**: bit-for-bit neutral | — |
+| 4.4 | Flight runner: asynchronous solve, fixed deadline, fallback, misses → supervisor; SIL, cflib and Crazyswarm2 links | **Kept.** SIL: 0 unsafe in 70 real-time flights. Hardware links untested | — |
+| 4.5 | Video recording | **Kept** | — |
+| 4.6a | Manoeuvring target (circle, weave) | **Kept** as scenarios | off (drift) |
+| 4.6b | CA predictor | **Not adopted**: 0/40 docked (G1) | off |
+| 4.6c | IMM (CV + CA) predictor | **Not adopted**: never better than CV (G2) | off |
+| 4.7 | Baselines: PID, LQR, linear MPC, RTI | **Kept** as comparisons | — |
+| 4.8 | Cooperative downwash feed-forward | **Kept**: removes every downwash-caused unsafe event; robust to ±30 % model error | on |
+| 4.9 | Yaw alignment for a keyed latch | **Kept** as an option: 10/10 with ≤ 6.5° error | off (symmetric port) |
+| 4.10 | `requirements.txt`, `pytest.ini`, 13 tests | **Kept** | — |
+
+### 21.3 Audit of the original 4a / 4b lists (first review report)
+
+| List | Item | Status | Where |
+|---|---|---|---|
+| 4a | Fix 2.1 (discretisation) | done, Category 2 | §7.1 |
+| 4a | Fix 1.1 (collision constraint) | done, Category 1 | §1.1 |
+| 4a | Fix 1.6–1.8 (wind, wind on target, thrust limit) | done, Category 1 | §1.6–1.8 |
+| 4a | Fix 1.2 / 1.5 (weights, Case-2 settings) | done, Category 1 | §1.2, §1.5 |
+| 4a | Fix 1.12 / 1.13 (ground truth, relative velocity) | done, Category 1 | §1.12, §1.13 |
+| 4a | Fix 2.8 (target lookup bug) | done, Category 1 | §1.14 |
+| 4a | Monte-Carlo runner, headless, metrics and solve time | done, Category 1 | `run_experiments.py`, §1.9–1.10 |
+| 4a | Merge the duplicated S / L scripts into one module + config | done, Category 1 | `docking/` |
+| 4a | `requirements.txt` | **done now** | §22.10 |
+| 4a | Unit tests: finite-difference Jacobians, discretisation | done, Category 2 | `tests/test_model.py` |
+| 4b | Parametrised CVXPY problem | done, Category 1 | §1.10 |
+| 4b | acados SQP-RTI comparison | **done now as RTI on the same solver** (one SCP iteration per step); acados itself not added (it would compare two solvers as well as two methods) | §22.7, §23.3 |
+| 4b | Proper trust region (SCvx) | done, Categories 1–2 | §1.11, §7.3 |
+| 4b | Asynchronous solve with latency compensation | compensation: Category 3; **asynchronous solve: now** | §14.5, §22.4 |
+| 4b | Port / cone following the target's attitude | done, Category 3 | §14.3 |
+| 4b | Yaw alignment | **done now** | §22.9 |
+| 4b | Downwash model | done, Category 3; **feed-forward now** | §14.4, §22.8 |
+| 4b | CA / IMM target predictor | **done now; not adopted** | §22.6, G1–G2 |
+| 4b | Terminal set | done, Category 2 (option) | §7.9 |
+| 4b | Baselines (PID, LQR, linear MPC) | **done now** | §22.7 |
+| 4b | Video recording | **done** (this category) | §22.5 |
+| 4b | Path to hardware via Crazyswarm2 | **done now** (untested on hardware) | §22.4, §25 |
+| new | Firmware yaw frame (found here) | **done now** | §22.1 |
+| new | Deadline misses → supervisor (found here) | **done now** | §22.4, G4 |
+
+## 22. Item by item
+
+### 22.1 (4.1) Yaw: firmware frame and yaw-rate setpoints — `ground_station.tilt_to_firmware`, `Config.yaw_mode / yaw_frame_comp`
+
+**Problem (found in this category; it would have crashed the first flight).**
+* The NMPC's input (φ, θ) describes the thrust direction in the **world** frame at zero yaw:
+  b3 = Ry(θ) Rx(φ) e3.
+* The Crazyflie firmware reads roll and pitch as ZYX Euler angles **in its own yaw frame**:
+  b3 = Rz(ψ) Ry(θ_fw) Rx(φ_fw) e3.
+* The two agree only at ψ = 0. In Categories 1–3 the simulated firmware held yaw at exactly 0,
+  so the mismatch never showed.
+* On hardware the yaw is whatever it was at take-off (cflib `send_setpoint` takes a yaw
+  *rate*). At ψ = 90° roll and pitch swap; at 180° they reverse.
+
+**Fix.**
+* (φ_fw, θ_fw) = tilt(Rz(−ψ̂) b3(φ, θ)), exact for any yaw. ψ̂ is the chaser's yaw from
+  motion capture.
+* Yaw is commanded as a rate, as cflib and Crazyswarm2 fly it: ψ̇ = k_ψ wrap(ψ_d − ψ̂),
+  k_ψ = 1.5 s⁻¹, at most 1 rad/s.
+* `cflib_setpoint(u, mass, yaw, yawrate)` applies the same conversion.
+* The simulated firmware now runs yaw in rate mode (the yaw attitude PID is bypassed), as on
+  the vehicle.
+
+`yaw_mode = "hold0"` (preset `CAT3_METHODS`) restores the Category-3 behaviour.
+
+### 22.2 (4.2) Real-time budget of a solve — `Config.scp_time_budget`
+
+* An SCP iteration is not started when it would end after the budget. The best accepted
+  iterate is applied (`PlanInfo.status = "budget"`).
+* In the Monte-Carlo runs the budget is off (`None`), so the numbers stay reproducible.
+* The flight runner sets it to 0.8 × the deadline (§22.4).
+
+### 22.3 (4.3) The plant / ground-station split — `plant.py`, `ground_station.py`, `sim.py`
+
+* `sim.py` was one 300-line loop mixing the world and the controller.
+* It is now two classes plus a 100-line loop:
+  * `Plant`: both vehicles, wind, downwash, sensors, the chaser's firmware. That is, what the
+    world and the vehicle provide.
+  * `GroundStation`: the filters, latency prediction, supervisor, NMPC and setpoint. That is,
+    exactly the code that runs on the PC in an experiment.
+* The interface between them is the hardware interface:
+  * **in:** a 100 Hz frame of motion capture plus on-board telemetry;
+  * **out:** a firmware setpoint (roll, pitch, thrust, yaw rate).
+* The split is bit-for-bit neutral: with `--preset cat3` the code reproduces
+  `results/journal/category3` exactly (test `test_cat3_preset_reproduces_category3`; identical
+  trajectory hashes for 4 episodes).
+
+### 22.4 (4.4) Path to hardware: the flight runner — `flight/`
+
+See §25 for what "path to hardware" means.
+
+**Runner.** `flight/runner.py` drives the *same* `GroundStation` with wall-clock time.
+* **Asynchronous solve.** At every 10 Hz tick the solve starts in a worker thread. The main
+  thread keeps receiving frames and re-sending the active setpoint, at least every 20 ms, as
+  the firmware watchdog requires.
+* **Fixed deadline.** At tick + 70 ms the runner sends either the new input or, if the solve is
+  late, the fallback (the next input of the previous plan, planner fallback F1).
+  * A solve that finishes early is held until the deadline. The command therefore always
+    reaches the vehicle at tick + deadline + radio = tick + `cmd_delay`.
+  * That is exactly the latency the ground station predicts over. With a variable send time
+    the prediction would be wrong by the jitter.
+* **Misses go to the supervisor.** A missed deadline counts as a planner fallback, so three
+  misses in a row trigger an abort.
+  * This hook was added after the first SIL test. With a 30 ms deadline and no hook, 181 of 200
+    deadlines were missed. The chaser then flew on stale plans and timed out after a near-miss:
+    the hull spheres overlapped, α = 0.83.
+* **Estimator consistency.** Frames that arrive during a solve are applied after it, so the
+  estimator never changes under the solver.
+* **Safety outside the supervisor.**
+  * high-level take-off and go-to the start point before handing over;
+  * high-level land on GIVE_UP, on a long BLIND, at the end, or on an exception;
+  * Ctrl-C is the emergency stop (motors off).
+
+**Links** (same API; only the link changes from simulation to hardware):
+* `sim_link.SimLink`: the simulated `Plant` stepped to the wall clock (software-in-the-loop),
+  with the motion-capture delay line and the radio latency.
+* `cflib_link.CflibLink`:
+  * Crazyradio and cflib, plus a motion-capture client (`motioncapture`: Vicon, OptiTrack,
+    Qualisys, VRPN);
+  * extpose streamed to both vehicles;
+  * the accelerometer logged at 100 Hz;
+  * frames assembled exactly as `Plant.frame()` (lost body > 15 ms → lost frame).
+* `ros2_link.Ros2Link`: Crazyswarm2 (`/poses`, `cmd_vel_legacy`, the take-off / go_to / land /
+  emergency services).
+
+**The cflib and ROS 2 links are untested.** There are no vehicles, and cflib and ROS 2 are not
+installed in this environment. They are written against the documented APIs. The SIL link is
+tested (§23.8).
+
+### 22.5 (4.5) Video — `viz.VideoRecorder`, `run_case.py --video`
+
+* Offscreen MuJoCo rendering of the same overlays as the viewer, encoded to MP4 with ffmpeg.
+* Options: follow or wide camera; slow motion; the last frame held for 1.5 s.
+
+### 22.6 (4.6) Manoeuvring target and its prediction — `environment.QuadTarget.reference`, `prediction.py`, `planner.target_prediction`
+
+**Target.** A third scenario next to the drifting (distressed) target: a healthy target that
+flies with its own PD (k_p 4, k_d 3) on a reference.
+* `circle`: radius 0.5 m at 0.3 m/s (0.18 m/s² centripetal).
+* `weave`: Case-2 drift plus ±0.5 m S-turns at 0.3 m/s peak.
+
+**Predictors** (100 Hz, position only):
+* CV: the existing filter.
+* CA: constant acceleration with white jerk.
+* IMM: interacting multiple model, mixing CV and CA (Blom & Bar-Shalom).
+
+**Planner.**
+* With [p, v, a] it extrapolates the target with an acceleration that decays over
+  `target_acc_horizon` = 1 s: a manoeuvre is not held for the whole 2.5 s horizon.
+* The velocity reference becomes per stage, as a new DPP parameter (`v_Tk`). The CV problem is
+  unchanged.
+
+### 22.7 (4.7) Baselines — `baselines.py`, `run_case.py --controller`
+
+All run on the same plant, estimator, latency prediction and supervisor.
+
+| | What | Rate |
+|---|---|---|
+| SCP-NMPC | this work (4 SCP iterations) | 10 Hz |
+| RTI | the same subproblem, one SCP iteration per step (real-time iteration) | 10 Hz |
+| Linear MPC | the same subproblem, dynamics linearised once about the hover / wind trim, one solve, no trust region | 10 Hz |
+| LQR | infinite-horizon LQR on the hover-linearised NMPC model, position error saturated at 0.6 m | 50 Hz |
+| PID | Crazyflie structure: position P → velocity PI → acceleration → attitude; 1 m/s cruise, 0.3 m/s final approach, integrator reset at the phase switch | 50 Hz |
+
+**Guidance for PID and LQR.** They cannot handle constraints online, so they follow hand-made
+guidance:
+* the standoff point, then the port;
+* via a waypoint beside the obstacle when the straight line is blocked.
+
+The PID's final-approach cap and integrator reset were added after a first run in which every
+PID dock overshot the port (hull overlap). The comparison is meant to be fair to the baselines.
+
+### 22.8 (4.8) Cooperative downwash feed-forward — `Config.downwash_ff`, `QuadTarget.outer`
+
+* In a docking experiment both vehicles are ours, and the ground station knows the chaser's
+  position, attitude and commanded thrust.
+* The target therefore feeds forward the wake force the model predicts: a_ff = −F_dw / m_T.
+  * The prediction uses the chaser's *commanded* thrust, not the true rotor force.
+  * The gain `downwash_ff_gain` tests a wrong wake model.
+* On hardware this is the acceleration feed-forward of Crazyswarm2's `cmd_full_state`
+  (Mellinger or PID controller).
+
+### 22.9 (4.9) Yaw alignment for a keyed latch — `Config.yaw_align`, `eps_yaw_deg`
+
+* With `yaw_align` the chaser's yaw set-point is the target's measured yaw plus
+  `yaw_offset_deg`.
+* Phase 1 starts only when the yaw error is below 15°.
+* Capture also requires |yaw error| ≤ 10° (`eps_yaw_deg`), as a keyed latch would.
+* The target can hold a heading (`target_yaw0_deg`) or turn (`target_yaw_rate_deg`).
+* Off by default: the port of the current design is rotationally symmetric.
+
+### 22.10 (4.0) Engineering — `requirements.txt`, `pytest.ini`, tests
+
+* Pinned versions that produced every published number.
+* A `pytest.ini` so that `python -m pytest` works even with a user-site pytest plugin installed.
+  A dash plugin broke collection on the review machine.
+* 13 new tests (30 in total):
+  * the yaw-frame identity at 4 yaws;
+  * `cflib_setpoint` with yaw;
+  * the firmware yaw-rate mode;
+  * the command timeline and deadline fallback;
+  * the CA / IMM filters;
+  * the acceleration prediction and DPP;
+  * the time budget;
+  * the baselines;
+  * Category-3 reproduction;
+  * a full SIL flight of the runner.
+
+## 23. Results (`results/journal/category4/`; 10 seeds per level)
+
+Outcome columns: docked / safe abort / timeout / unsafe. Times are means over docked
+episodes. NMPC wall times from these runs are not quoted: the campaign shared the machine with
+unrelated jobs (load average ≈ 15 on 12 cores). The idle timing of Part III (§14.5: 42 ms mean,
+p99 62 ms) still applies; the Category-4 changes add no work to the solve.
+
+### 23.1 Paper experiments on the default stack (`cases/`, `wind/`, figure `wind_comparison.png`)
+
+| Static, σ [m/s] | 0.1 | 0.3 | 0.5 | 1.0 | 1.5 | 2.0 |
+|---|---|---|---|---|---|---|
+| Category 3 (outcomes) | 10/0/0/0 | 10/0/0/0 | 9/1/0/0 | 4/5/1/0 | 1/8/0/1 | 0/7/1/2 |
+| **Category 4** (outcomes) | **10/0/0/0** | **10/0/0/0** | **10/0/0/0** | **5/4/1/0** | **6/4/0/0** | **2/7/1/0** |
+| Category 4: time to dock [s] | 5.13 | 5.39 | 7.85 | 11.8 | 10.4 | 12.6 |
+| Category 4: port error [cm] | 3.7 | 3.8 | 3.5 | 3.2 | 3.2 | 3.5 |
+
+* Case 2 (linear): 10/10, 5.21 ± 1.06 s, 3.7 cm.
+* Cone violation: 0° up to σ = 0.3.
+* Minimum obstacle distance 0.600–0.603 m (the constraint is 0.6 m).
+* The gain in wind comes from the downwash feed-forward (§23.5). With the target's sag
+  removed, the port stops bouncing during the final descent.
+
+### 23.2 Yaw frame (`yaw_frame/`; static, σ = 0.1; yaw never corrected, k_ψ = 0)
+
+| Chaser yaw | converted (4.1) | not converted (Category 3 code on hardware) |
+|---|---|---|
+| 0° | 10/0/0/0, 5.13 s | 10/0/0/0, 5.14 s |
+| 30° | 10/0/0/0, 5.14 s | 10/0/0/0, 5.17 s, energy 31 vs 23 |
+| 90° | **10/0/0/0, 5.05 s** | **0/0/0/10**: every episode leaves the fence by 2.3 m; energy 336 |
+
+At 90° the unconverted roll and pitch act on the wrong axes. The NMPC fights its own commands
+until the supervisor aborts. A Crazyflie that takes off facing along the y axis would have done
+exactly this.
+
+### 23.3 Baselines (`baselines/`, figure `baselines_outcomes.png`)
+
+| Controller | Static σ 0.1 | Linear σ 0.1 | Static σ 0.5 | Time σ 0.1 [s] | Port error [cm] | Energy | Min. obstacle [m] |
+|---|---|---|---|---|---|---|---|
+| **SCP-NMPC** | **10/0/0/0** | **10/0/0/0** | **10/0/0/0** | 5.1 | 3.7 | 22.8 | 0.603 |
+| RTI (1 SCP iteration) | 9/1/0/0 | 4/6/0/0 | 4/4/2/0 | 10.1 | 3.9 | 23.2 | 0.603 |
+| Linear MPC (hover model) | 9/1/0/0 | 4/6/0/0 | 4/4/2/0 | 10.1 | 3.8 | 24.5 | 0.599 |
+| LQR (+ waypoint) | 10/0/0/0 | 10/0/0/0 | 7/0/0/**3** | 8.5 | 2.4 | 4.8 | 0.697 |
+| PID (+ waypoint) | 9/0/0/**1** | 10/0/0/0 | 7/0/0/**3** | 6.5 | 0.6 | 9.5 | 0.694 |
+
+**RTI and linear MPC.**
+* They dock, but twice as slowly. One linearisation per 0.1 s step tracks the nonlinear
+  optimum less closely than four SCP iterations per step.
+* On the moving target that delay lets it drift out of the arena first. The supervisor then
+  aborts: 5 `target_out` aborts and 1 `pos_stale` abort in 10 episodes.
+* The SCP iterations are what make the method work in real time.
+* Linear MPC also violates the cone more (3.9° and 7.4° vs 0° and 2.5°).
+
+**LQR and PID** are accurate and frugal in nominal conditions. The PID's slow final approach
+gives 0.6 cm. At σ = 0.5 each has 3 unsafe episodes:
+* **one real collision** with the target: a mesh contact before capture;
+* two flights more than 0.3 m beyond the fence, following the drifting target (they have no
+  fence constraint).
+
+PID also has one hull-sphere overlap at σ = 0.1.
+
+The constraints (cone, collision, fence) that only the MPC enforces are what keep it safe.
+
+### 23.3b Head-to-head comparison (`compare/`, figure `compare_outcomes.png`; 20 seeds per cell)
+
+The five controllers on six conditions, 120 episodes each (600 in total). Outcomes:
+docked / safe abort / timeout / unsafe.
+
+| Condition | SCP-NMPC | RTI | Linear MPC | LQR | PID |
+|---|---|---|---|---|---|
+| Static, σ 0.1 | **20/0/0/0**, 5.2 s | 17/3/0/0, 10.4 s | 17/3/0/0, 10.4 s | 20/0/0/0, 9.0 s | 19/0/0/1, 6.4 s |
+| Linear, σ 0.1 | **20/0/0/0**, 5.3 s | 8/12/0/0 | 8/12/0/0 | 20/0/0/0, 8.9 s | 19/0/0/1, 5.9 s |
+| Static, σ 0.3 | **20/0/0/0**, 5.4 s | 13/4/3/0 | 13/5/2/0 | 19/0/0/1 | 19/0/0/1 |
+| Static, σ 0.5 | **19/1/0/0**, 7.0 s | 6/10/4/0 | 6/10/4/0 | 16/0/0/4 | 17/0/0/3 |
+| Static, σ 1.0 | 7/12/1/0 | 2/17/1/0 | 2/17/1/0 | 6/0/0/14 | 12/0/0/8 |
+| Circling target, σ 0.1 | 17/1/2/0, 10.4 s | 1/6/13/0 | 2/6/12/0 | 16/4/0/0 | **20/0/0/0**, 6.7 s |
+
+| Total (120 each) | Docked | Safe abort | Timeout | **Unsafe** | Physical contacts | Time [s] | Port error [cm] |
+|---|---|---|---|---|---|---|---|
+| **SCP-NMPC** | 103 | 14 | 3 | **0** | **0** | 6.8 | 3.7 |
+| RTI | 47 | 52 | 21 | 0 | 0 | 11.7 | 4.1 |
+| Linear MPC | 48 | 53 | 19 | 0 | 0 | 11.8 | 4.1 |
+| LQR | 97 | 4 | 0 | 19 | 3 | 10.5 | 2.6 |
+| PID | 106 | 0 | 0 | 14 | 3 | 6.6 | 1.8 |
+
+* **SCP-NMPC is the best controller on this grid.** It is the only one that both docks often
+  (103/120) and is never unsafe. It is also the fastest safe controller.
+* **PID docks 3 more times, but is unsafe 14 times, 3 of them real collisions.** It never
+  aborts: where SCP-NMPC's supervisor aborts safely (σ = 1.0), PID pushes on and either docks
+  or leaves the fence / hits the target. It is the most accurate (1.8 cm) and the best on the
+  circling target (20/20, but with a 13° cone violation; SCP-NMPC 10.9°, LQR 24°).
+* **LQR** behaves like PID but slower, and is the least safe (19 unsafe, 13 of them beyond the fence at σ = 1.0).
+* **RTI and linear MPC** are as safe as SCP-NMPC but dock less than half as often and take
+  twice as long. On a moving target they lose it (aborts, timeouts). The extra SCP iterations
+  are what make the method work.
+* **Cost.** SCP-NMPC needs ~42 ms per solve on an idle machine (§14.5); RTI and linear MPC
+  about a third of that; PID and LQR under 1 ms. Solve times from this run are not quoted
+  (machine under external load).
+
+### 23.4 Manoeuvring target (`manoeuvre/`, figure `manoeuvre_outcomes.png`; σ = 0.1)
+
+| Predictor | Circle | Circle + feed-forward | Weave | Weave + feed-forward |
+|---|---|---|---|---|
+| CV | 1/1/7/1 | **9/0/1/0**, 10.5 s | 9/1/0/0, 6.6 s | **10/0/0/0**, 5.9 s |
+| CA | 0/2/8/0 | 0/2/8/0 | 0/10/0/0 | 0/10/0/0 |
+| IMM (CV + CA) | 0/2/7/1 | 8/1/1/0, 10.4 s | 7/2/0/1, 10.4 s | 10/0/0/0, 8.5 s |
+
+* Without feed-forward, the circling target fails for a reason other than prediction. The wake
+  acts on a target that is itself manoeuvring with its own PD. In one traced episode its speed varied between 0.28 and 0.36 m/s around the nominal 0.3 m/s,
+  so the 0.15 m/s relative-speed tolerance was rarely met for the full 0.5 s hold.
+* Without downwash, CV docks 4/4 (probe).
+* The feed-forward fixes that.
+* The constant-velocity predictor remains the best (G1, G2).
+
+### 23.5 Downwash feed-forward vs chaser size (`downwash_ff/`, figure `downwash_ff_outcomes.png`)
+
+| Chaser thrust / CF2 | σ 0.1, no FF | σ 0.1, **FF** | σ 0.5, no FF | σ 0.5, **FF** |
+|---|---|---|---|---|
+| 0.5 (half-weight chaser) | 10/0/0/0, 4.94 s | 10/0/0/0, 5.13 s | 8/2/0/0 | **10/0/0/0** |
+| 0.75 | 5/1/2/2 | **9/1/0/0** | 2/1/2/5 | **9/1/0/0** |
+| 1.0 (equal CF2 pair) | 0/0/1/9 | 2/2/6/**0** | 0/2/0/8 | 4/4/2/**0** |
+
+Peak target tilt drops with the feed-forward, e.g. 6.8° → 5.6° (equal pair) and 3.6° → 3.0°
+(¾).
+
+### 23.6 Feed-forward with a wrong wake model (`ff_model_error/`; σ = 0.1)
+
+| Chaser | FF gain 0.7 | 1.0 | 1.3 |
+|---|---|---|---|
+| 0.5 | 10/0/0/0, 4.98 s | 10/0/0/0, 5.13 s | 10/0/0/0, 5.25 s |
+| 0.75 | 9/1/0/0, 5.70 s | 9/1/0/0, 4.80 s | 10/0/0/0, 8.52 s |
+
+A wake model that is 30 % too weak or too strong changes nothing safety-relevant. It must
+still be checked in flight (§17 item 7: log the target's sag under a hovering chaser).
+
+### 23.7 Yaw alignment (`yaw_align/`; Case 2, target heading 45°)
+
+| Target turn rate | No alignment: yaw error at capture | **Alignment**: docked, yaw error | time |
+|---|---|---|---|
+| 0°/s | 44.9° | 10/10, **0.3°** | 5.34 s |
+| 5°/s | 72.9° | 10/10, **3.2°** | 5.29 s |
+| 10°/s | 101.1° | 10/10, **6.5°** | 5.28 s |
+
+* The residual error is the yaw loop's lag behind a turning target: ψ̇ / k_ψ = 3.3° at 5°/s.
+* The alignment costs 0.1 s.
+
+### 23.8 Software-in-the-loop flights of the runner (`sil/`, `sil_sequential/`; static, σ = 0.1, 20 s limit)
+
+Measured under the unrelated machine load mentioned above, so the solve times are pessimistic.
+
+| Deadline / SCP budget | Docked / give-up / timeout | Unsafe | Deadline misses | Solve ms mean / max |
+|---|---|---|---|---|
+| 70 ms / 56 ms (default), 4 parallel | 9 / 0 / 1 | 0 | 1.1 % | 44 / 81 |
+| 70 ms / 56 ms, sequential | 4 / 0 / 6 | 0 | 1.0 % | 45 / 81 |
+| 70 ms / none, 4 parallel | 1 / 9 / 0 | 0 | 34.9 % | 49 / 87 |
+| 70 ms / none, sequential | 0 / 10 / 0 | 0 | 57.5 % | 64 / 126 |
+| 50 ms / 40 ms | 9 / 0 / 1 | 0 | 1.2 % | 32 / 46 |
+| 30 ms / 24 ms | 3 / 2 / 5 | 0 | 16.8 % | 24 / 106 |
+| 30 ms / none | 0 / 4 / 6 | 0 | 78.1 % | 30 / 48 |
+
+* **No SIL flight was unsafe** (70 flights, closest approach α > 1, no contact).
+* **The time budget is what makes real time work.** On a loaded machine an unbudgeted solve
+  misses a third to half of the deadlines. The supervisor correctly gives up, but the vehicle
+  never docks. With the budget, misses fall to about 1 %.
+* **Under load the dock is slower.** With the budget it took 10–12 s, against 5.2 s in a single
+  SIL flight on a lightly loaded machine (5 misses in 52 ticks) and 5.1 s in the simulation.
+  The cause is the physics and the solver sharing one Python process under external load;
+  timeouts occur with the budget on.
+* Before flying, re-run `tools/sil_campaign.py` on the flight PC, idle, and require ≥ 9/10
+  docked and < 2 % misses.
+* The flight PC must not run anything else during an experiment.
+
+## 24. What failed, and exactly which change caused it
+
+| # | Change | What happened | Decision |
+|---|---|---|---|
+| G1 | CA target predictor (`target_predictor = "ca"`) | 0/40 docked on the manoeuvring targets: circle 0/10 and 0/10 (with feed-forward), weave 0/10 and 0/10. From 1 cm motion capture at 100 Hz the acceleration estimate is noisy (±0.1–0.2 m/s² per sample). Extrapolated over the horizon it makes the predicted port jitter, and the chaser never settles. On the weave the drifting target finally leaves the arena and the supervisor aborts (`target_out`). | **Not adopted.** CV stays. |
+| G2 | IMM (CV + CA) predictor | Never better than CV: circle 8/10 vs 9/10, weave 10/10 at 8.5 s vs 10/10 at 5.9 s (with feed-forward). Without feed-forward 1 unsafe episode in each motion. | **Not adopted** (kept as an option). |
+| G3 | Equal-size chaser, even with the feed-forward | The feed-forward removes the target's sag (altitude held to ~1 cm) and every unsafe event (9 → 0 at σ = 0.1). Only 2/10 dock, however. The wake's *torque* (off-centre wake on the target's rotors) makes the target wobble by 2–5°. Its port, 0.21 m above the centre, then moves at 0.2–0.45 m/s, beyond the 0.15 m/s capture tolerance. | Equal-size docking from above remains **not feasible**; now safe (timeouts and aborts, no unsafe event). |
+| G4 | First version of the flight runner (deadline misses not reported to the supervisor) | SIL with a 30 ms deadline: 181/200 deadlines missed. The chaser flew on stale plans, timed out, and its hull sphere overlapped the target's (α = 0.83). | **Fixed**: a miss counts as a planner fallback. The same test now aborts, retries and gives up, with the closest approach at α = 3.4. |
+| G5 | PID baseline as first tuned (1 m/s everywhere) | 5/5 docks overshot the port (hull overlap α = 0.85). | Re-tuned in the baseline's favour (0.3 m/s final approach, integrator reset); results in §23.3. |
+| G6 | PID / LQR waypoint, first version | When start, obstacle and goal were almost collinear, a 5 mm offset chose the "side" along the flight direction. | **Fixed** (side = across the line) before the reported baseline runs. |
+| — | Yaw *without* the firmware-frame conversion | At 90° heading: 10/10 unsafe (2.3 m beyond the fence). At 30°: docks, slower. | The conversion is **mandatory** (on in the default and in `cflib_setpoint`). |
+
+## 25. What "path to hardware" means
+
+"Path to hardware" (item 10 of the original 4b list) is the software that connects the
+controller you validated in simulation to the real vehicles. In Categories 1–3 the
+controller lived *inside* the simulation loop. Nothing could fly it, and nothing showed it
+survives real time:
+* real solve times;
+* a solve that is late;
+* a radio that must be fed setpoints;
+* a take-off and a landing.
+
+It has three parts. All three are now in the code.
+
+1. **One controller, two worlds** (§22.3). `GroundStation` is the only controller. It sees
+   exactly what hardware provides (motion capture + telemetry) and outputs exactly what the
+   firmware takes (roll, pitch, thrust, yaw rate). Simulation and flight run *the same object*,
+   so what was validated is what flies.
+2. **Real-time execution** (§22.4). `flight/runner.py` provides:
+   * the asynchronous solve;
+   * the fixed command deadline that makes the latency the predictor assumes the latency that
+     happens;
+   * the fallback on a late solve, and the supervisor seeing it;
+   * the setpoint keep-alive the firmware watchdog needs;
+   * take-off and hand-over, landing, and the emergency stop.
+3. **Swappable links.**
+   * `--link sim` runs it against MuJoCo in wall-clock time (software-in-the-loop, tested).
+   * `--link cflib` runs it against Crazyflies over Crazyradio, with Vicon / OptiTrack /
+     Qualisys.
+   * `--link ros2` runs it inside Crazyswarm2.
+   * The hardware links are written against the documented APIs but **untested** here.
+
+The sequence to the first docking flight:
+1. SIL (`--link sim`).
+2. Props-off: sign check, latency measurement, `identify_plant`.
+3. Chaser alone, hovering on the runner (`p_target0` far away).
+4. A static target on a stand (`target_model = "kinematic"`).
+5. A hovering target.
+6. Moving target.
+
+§17's checklist applies at every step.
+
+## 26. What remains
+
+* **Fly it.** Follow §25's sequence and §17's checklist.
+  * Re-run the SIL campaign on the idle flight PC first (§23.8).
+  * The cflib and Crazyswarm2 links are untested. Expect to debug message formats, log-block
+    sizes and the pitch sign.
+* **Equal-size docking from above** (G3). The feed-forward removes the sag but not the
+  wake-induced wobble. Options:
+  * a torque feed-forward on the target (needs a firmware hook below the attitude PID);
+  * a capture mechanism at the target's centre of mass (the port's 0.21 m lever arm turns 4°
+    of wobble into 0.2–0.45 m/s);
+  * a side or tilted approach axis (`n_app`, supported).
+* **Manoeuvring targets.** A coordinated-turn (CT) model in the IMM, instead of CA, is the
+  textbook choice for circles; CA's noisy acceleration is what failed. With 1 cm motion capture,
+  the target's own *commanded* acceleration (sent by a cooperative target) would be far better
+  than any estimate.
+* **acados.** Code-generated SQP-RTI with several iterations would cut the 42 ms solve, and
+  with it the deadline misses. That changes the solver, not the method.
+* **Timing on the flight PC**, idle, single process.
+
+## 27. Reproducing Part IV
+
+```bash
+cd simulation
+pip install -r requirements.txt
+python -m pytest                                          # 30 tests (one SIL flight in real time)
+O=../results/journal/category4
+for s in yaw_frame baselines cases wind manoeuvre downwash_ff ff_model_error yaw_align; do
+  python run_experiments.py --sweep $s --trials 10 --out $O
+done
+python run_experiments.py --sweep compare --trials 20 --out $O       # 600 episodes
+python tools/sil_campaign.py --out $O/sil --seeds 10 --parallel 4            # wall clock: idle machine
+python tools/plot_outcomes.py $O/baselines   --out $O/baselines_outcomes.png
+python tools/plot_outcomes.py $O/compare     --out $O/compare_outcomes.png
+python tools/plot_outcomes.py $O/manoeuvre   --out $O/manoeuvre_outcomes.png
+python tools/plot_outcomes.py $O/downwash_ff --out $O/downwash_ff_outcomes.png
+python tools/compare_sweeps.py ../results/journal/category3/wind $O/wind \
+  --labels "Category 3" "Category 4 (downwash feed-forward)" --out $O/wind_comparison.png
+python run_case.py --preset cat3                          # the Category-3 code
+python run_case.py --controller pid                       # a baseline
+python run_case.py --set target_motion='"circle"' --video runs/circle.mp4
+python -m flight.runner --link sim                        # the flight runner, SIL
+```
+
+About 35 minutes of Monte-Carlo on 11 cores; the SIL campaign runs in real time (~10 min).
